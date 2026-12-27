@@ -1,0 +1,45 @@
+/// PURPOSE  Which of a page's panels is meant, and how far each one is scrolled.
+/// WHY      Two panels side by side must scroll apart from each other, so every key and wheel
+///          turn first has to know which one it is for.
+/// RULES    The wheel is for the panel under the pointer, keys are for the lit one. A page with
+///          one panel has only the first, whatever is lit.
+/// EFFECTS  none
+namespace lookout.screen
+
+/// Which panel the keys are for, while there are two.
+@derive(Copy, Eq, Show)
+priv enum Side { Left, Right }
+
+/// Columns left of the first panel: the panels are centred together. Two columns between them.
+priv fn panels_start(panes: Vec<Pane>, width: u64) -> u64 {
+    let used = 0u64
+    for p in panes { used += p.width + 2 }
+    (width + 2 - std.num.min(width + 2, used)) / 2
+}
+
+/// The panel at a column (0-based): 1 from the second panel's left border on, otherwise 0.
+priv fn panel_at(panes: Vec<Pane>, column: u64, width: u64) -> u64 {
+    if panes.len() < 2 { return 0 }
+    if column >= panels_start(panes, width) + panes[0].width + 2 { 1 } else { 0 }
+}
+
+/// The number of the panel the keys are for.
+priv fn lit_panel(s: State, panes: Vec<Pane>) -> u64 {
+    if panes.len() < 2 { return 0 }
+    match s.side { .Left => 0, .Right => 1 }
+}
+
+/// Gives the keys to panel `i` of two.
+priv fn light(mut s: State, i: u64) { s.side = if i == 0 { Side.Left } else { Side.Right } }
+
+/// How far panel `i` is scrolled. Not yet held to its limit: a window or a list can shrink.
+priv fn scroll_of(s: State, i: u64) -> u64 { if i == 0 { s.scroll } else { s.side_scroll } }
+
+priv fn set_scroll(mut s: State, i: u64, to: u64) { if i == 0 { s.scroll = to } else { s.side_scroll = to } }
+
+/// A newly shown page starts at its top, with the keys for the side that has the helpers.
+priv fn scroll_to_top(mut s: State) {
+    s.scroll = 0
+    s.side_scroll = 0
+    s.side = .Right
+}

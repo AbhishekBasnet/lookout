@@ -1,0 +1,129 @@
+namespace lookout.screen
+
+priv fn many(n: u64) -> Vec<lookout.model.Session> {
+    let out: Vec<lookout.model.Session> = []
+    for i in 0..n { out.push(a_session(i + 1, "Project $i", .Resting, [])) }
+    out
+}
+
+test "banner, rows and hints fit at 80x24, 100x30 and 160x50" {
+    let s = started(usual())
+    for (cols, rows) in [(80u16, 24u16), (100u16, 30u16), (160u16, 50u16)] {
+        let text = screen_at(s, cols, rows)
+        assert shows(text, "Needs you: Shop is waiting for your OK (3 min)")
+        assert shows(text, "Enter Go to session") && shows(text, "→ See more") && shows(text, "Q Quit")
+        assert text.split("\n").len() == rows.to_u64()
+    }
+}
+
+test "a small window asks to be made bigger and still counts who needs you" {
+    let text = screen_at(started(usual()), 70, 20)
+    assert shows(text, "Make this window a little bigger")
+    assert shows(text, "1 session needs you")
+}
+
+test "enter does nothing while the window is too small to see what it would do" {
+    let s = started(usual())
+    on_key(mut s, terminal.Event.Resize { cols: 70, rows: 20, width: 0, height: 0, inband: false })
+    key(mut s, terminal.KEY_ENTER)
+    assert take_order(mut s) is .None
+}
+
+test "forty sessions scroll so the selected one is always visible" {
+    let s = started(many(40))
+    for i in 1..40u64 {
+        key(mut s, 'j')
+        assert chosen_row(s, 80, 24, "○ Project $i ")
+    }
+    for i in 0..39u64 {
+        key(mut s, 'k')
+        assert chosen_row(s, 100, 30, "○ Project ${38 - i} ")
+    }
+}
+
+test "helpers far down a session's page scroll into view, and back up to the top" {
+    let helpers: Vec<lookout.model.Helper> = []
+    for i in 10..40u64 { helpers.push(a_helper("h$i", "Job number $i", .Working, "Reading a.txt", false)) }
+    let s = started([a_session(1, "Garden", .Working, helpers)])
+    key(mut s, terminal.KEY_RIGHT)
+    for i in 10..40u64 {
+        key(mut s, 'j')
+        assert chosen_row(s, 80, 24, "Job number $i")
+    }
+    for _ in 0..30 { key(mut s, 'k') }
+    assert s.cursor is .Session { pid: 1 } && s.scroll == 0
+}
+
+test "wide characters stay inside the panel edge" {
+    let sessions: Vec<lookout.model.Session> = [a_session(1, "写真写真写真写真写真写真写真写真写真写真写真写真写真写真写真写真写真写真写真写真写真写真写真写真", .Working, [a_helper("h1", "ギャラリー🌲ギャラリーギャラリーギャラリーギャラリーギャラリーギャラリー", .Working, "Reading 長い名前.ts", false)])]
+    let s = started(sessions)
+    let framed = 0u64
+    for (cols, rows) in [(80u16, 24u16), (100u16, 30u16)] {
+        let text = screen_at(s, cols, rows)
+        assert shows(text, "写") && shows(text, "…")
+        for row in text.split("\n") {
+            assert columns_of(row) <= cols.to_u64()
+            if shows(row, "│") {
+                assert columns_of(row) == 99 && row.ends_with("│")
+                framed += 1
+            }
+        }
+    }
+    assert framed > 10
+}
+
+test "one panel scrolls by scroll alone wherever the pointer is, and Tab does nothing" {
+    for (cols, rows, page) in [(100u16, 30u16, 0u64), (129u16, 40u16, 0u64), (160u16, 24u16, 1u64), (160u16, 24u16, 2u64)] {
+        let x = both_long()
+        for i in 0..60i64 { x.helpers[0].facts.steps.push(a_step("Part $i", 3000 - i, true)) }
+        let s = sized(x, cols.to_u32(), rows.to_u32())
+        if page == 1 { key(mut s, '?') }
+        if page == 2 { update(mut s, .PickHelper("h1")) }
+        wheel_at(mut s, terminal.MOUSE_SCROLL_DOWN, cols.to_u32() - 3)
+        assert s.scroll == 2 && s.side_scroll == 0
+        wheel_at(mut s, terminal.MOUSE_SCROLL_DOWN, 3)
+        assert s.scroll == 4 && s.side_scroll == 0
+        let side = s.side
+        let text = screen_at(s, cols, rows)
+        key(mut s, terminal.KEY_TAB)
+        assert s.side == side && s.scroll == 4 && screen_at(s, cols, rows) == text
+        key(mut s, terminal.KEY_PAGE_DOWN)
+        assert s.scroll > 4 && s.side_scroll == 0
+    }
+}
+
+test "the pointer is over the second panel from its left border on" {
+    for (cols, start, width) in [(130u64, 1u64, 63u64), (160u64, 1u64, 78u64), (250u64, 14u64, 110u64)] {
+        let s = sized(both_long(), cols.to_u32(), 50)
+        prepare(mut s, cols, 50)
+        assert s.built.panes.len() == 2 && panels_start(s.built.panes, cols) == start
+        let second = start + width + 2
+        for col in [0u64, start, start + width - 1, start + width, start + width + 1] { assert panel_at(s.built.panes, col, cols) == 0 }
+        for col in [second, second + 1, cols - 1, 100000u64] { assert panel_at(s.built.panes, col, cols) == 1 }
+        // The same column is where the border is drawn.
+        for row in screen_at(s, cols.to_u16(), 50).split("\n") {
+            if shows(row, "╭─ Helpers") { assert columns_of(std.text.split_once(row, "╭─ Helpers")?.before) == second }
+        }
+    }
+    let s = sized(both_long(), 100, 30)
+    prepare(mut s, 100, 30)
+    for col in [0u64, 50, 99, 100000] { assert panel_at(s.built.panes, col, 100) == 0 }
+}
+
+test "a window made narrow has one usable panel, and widened again two" {
+    let s = two_panels()
+    for _ in 0..3 { key(mut s, terminal.KEY_PAGE_DOWN) }
+    let _ = on_key(mut s, terminal.Event.Resize { cols: 100, rows: 30, width: 0, height: 0, inband: false })
+    for row in screen_at(s, 100, 30).split("\n") { assert columns_of(row) <= 100 }
+    for _ in 0..80 { key(mut s, terminal.KEY_PAGE_UP) }
+    assert s.scroll == 0
+    wheel_at(mut s, terminal.MOUSE_SCROLL_DOWN, 90)
+    assert s.scroll == 2
+    let _ = on_key(mut s, terminal.Event.Resize { cols: 160, rows: 50, width: 0, height: 0, inband: false })
+    let text = screen_at(s, 160, 50)
+    assert shows(text, "╭─ Garden") && shows(text, "╭─ Helpers and activity")
+    key(mut s, terminal.KEY_TAB)
+    let lit = if s.side is .Left { 0u64 } else { 1u64 }
+    for _ in 0..40 { key(mut s, terminal.KEY_PAGE_DOWN) }
+    assert (if lit == 0 { s.scroll } else { s.side_scroll }) == limit_of(mut s, lit)
+}

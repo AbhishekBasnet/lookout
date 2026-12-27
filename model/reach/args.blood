@@ -1,0 +1,60 @@
+/// PURPOSE  Small questions about a command's arguments.
+/// WHY      Every rule asks them, so they are asked one way.
+/// EFFECTS  none
+namespace lookout.model
+
+priv fn has(args: [Word], flag: str) -> bool {
+    for a in args { if a.text == flag { return true } }
+    false
+}
+
+priv fn any_of(args: [Word], flags: [str]) -> bool {
+    for f in flags { if has(args, f) { return true } }
+    false
+}
+
+/// A one-letter flag, alone or bundled: `f` is in `-rf`.
+priv fn short(args: [Word], letter: u8) -> bool {
+    for a in args {
+        let t: view str = a.text
+        if t.len() < 2 || t.byte(0) != '-' || t.byte(1) == '-' { continue }
+        for i in 1..t.len() { if t.byte(i) == letter { return true } }
+    }
+    false
+}
+
+/// The arguments that are not options.
+priv fn operands(args: [Word]) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let plain = false
+    for a in args {
+        if plain || !a.text.starts_with("-") || a.text == "-" { out.push(copy_word(a)) }
+        if a.text == "--" { plain = true }
+    }
+    out
+}
+
+priv fn first(args: [Word]) -> str {
+    for a in args { if !a.text.starts_with("-") { return a.text.clone() } }
+    ""
+}
+
+/// The word after the first operand, as in `git stash drop`.
+priv fn second(args: [Word]) -> str {
+    let ops = operands(args)
+    if ops.len() > 1 { ops[1].text.clone() } else { "" }
+}
+
+priv fn mentions(args: [Word], part: str) -> bool {
+    for a in args { if a.text.contains(part) { return true } }
+    false
+}
+
+priv fn lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    text_of(out)
+}

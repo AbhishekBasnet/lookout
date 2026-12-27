@@ -1,0 +1,64 @@
+/// PURPOSE  Turn a session's subagents folder into the list of its helpers.
+/// WHY      A helper is put together from two files and a few judgements; keeping that here
+///          leaves look.blood about sessions only.
+/// EFFECTS  std.sys.Fs (read only)
+namespace lookout.reader
+
+// Claude writes its note a moment before the log's last lines land.
+priv const RESUMED_AFTER_NS: i64 = 5000000000
+
+priv fn list_helpers(session_dir: str, state: lookout.model.SessionState, now_ns: i64, mut mem: Memory) -> Vec<lookout.model.Helper> needs { std.sys.Fs } {
+    let dir = std.path.join(session_dir, "subagents")
+    let out: Vec<lookout.model.Helper> = []
+    for e in entries_in(dir, mut mem.unread) {
+        if e.name.starts_with("agent-") && e.name.ends_with(".jsonl") {
+            out.push(read_helper(dir, e.name, state, now_ns, mut mem))
+        }
+    }
+    out
+}
+
+priv fn job_of(card: HelperCard) -> str {
+    if card.job.is_empty() { "A helper without a description" } else { card.job.clone() }
+}
+
+priv fn helper_log(session_dir: str, id: str) -> str { std.path.join(std.path.join(session_dir, "subagents"), "$id.jsonl") }
+
+priv fn read_helper(dir: str, file: str, session: lookout.model.SessionState, now_ns: i64, mut mem: Memory) -> lookout.model.Helper needs { std.sys.Fs } {
+    let id = std.text.replace(file, ".jsonl", "")
+    let path = std.path.join(dir, file)
+    let card = read_card(std.path.join(dir, "$id.meta.json"), mut mem.unread)
+    let job = job_of(card)
+    let facts = facts_of(path, job, mut mem)
+    let age_s = lookout.model.seconds_between(last_sign_ns(facts, card.at_ns, path), now_ns)
+    // With no time for the note we cannot tell, so what it says stands.
+    let resumed = card.at_ns > 0 && facts.last_ns > card.at_ns + RESUMED_AFTER_NS
+    let mark: lookout.model.HelperMark = if resumed { .Unmarked } else { card.mark }
+    lookout.model.Helper {
+        id,
+        kind: card.kind.clone(),
+        job,
+        state: lookout.model.helper_state(mark, facts.ending, age_s, session),
+        age_s,
+        facts,
+    }
+}
+
+/// A helper that has only just started may have no timed line yet. Then its note's time,
+/// or the log file's own, says how fresh it is; without this it would look decades old.
+priv fn last_sign_ns(facts: lookout.model.LogFacts, card_ns: i64, path: str) -> i64 needs { std.sys.Fs } {
+    if facts.last_ns > 0 { return facts.last_ns }
+    if card_ns > 0 { return card_ns }
+    // The failure to read this file is already reported by `facts_of`.
+    try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
+}
+
+/// Active helpers first, then the most recently active.
+priv fn helper_order(h: lookout.model.Helper) -> u64 {
+    let group = match h.state {
+        .Working => 0u64,
+        .Quiet => 1u64,
+        .Finished | .Stopped | .Ended => 2u64,
+    }
+    group * 1000000000000 + h.age_s
+}

@@ -1,0 +1,181 @@
+/// PURPOSE  Split a shell command into simple commands: words, redirections, what joins them.
+/// WHY      Only the first word of a command runs. Text in quotes, comments and heredoc bodies
+///          is data, and must not be judged as if it were a command.
+/// RULES    Never traps, whatever the input. Work grows in step with the length.
+/// EFFECTS  none
+namespace lookout.model
+
+priv const MAX_TEXT: u64 = 1048576
+priv const MAX_CMDS: u64 = 20000
+
+/// `var`: holds something only known when it runs. `glob`: an unquoted `*` or `?`.
+priv struct Word { text: str, var: bool = false, glob: bool = false }
+priv struct Out { target: Word, append: bool }
+/// How a command is joined to the one after it. `Open` is followed by `(`.
+@derive(Copy, Eq, Show)
+priv enum Sep { Next, Pipe, Back, Open }
+priv struct Cmd {
+    words: Vec<Word> = [],
+    outs: Vec<Out> = [],
+    ins: Vec<Word> = [],
+    sep: Sep = Sep.Next,
+    body: str = "",
+    subs: Vec<str> = [],
+    // Subshells: how many `(` open before this command, and `)` close after it.
+    enters: u64 = 0,
+    leaves: u64 = 0,
+}
+
+@derive(Copy, Eq)
+priv enum Expect { Arg, Write, Append, Read, Text }
+
+priv struct Waiting { cmd: u64, delim: Delim }
+
+pub struct Lex {
+    cmds: Vec<Cmd> = [],
+    cur: Cmd = Cmd {},
+    buf: std.bytes.Bytes,
+    open: bool = false,
+    var: bool = false,
+    glob: bool = false,
+    expect: Expect = Expect.Arg,
+    waiting: Vec<Waiting> = [],
+    entering: u64 = 0,
+}
+
+pub fn Lex.put(mut l: Lex, c: u8) {
+    l.buf.push_byte(c)
+    l.open = true
+}
+
+pub fn Lex.put_range(mut l: Lex, s: str, from: u64, to: u64) {
+    let end = std.num.min(to, s.len())
+    for k in from..end { l.buf.push_byte(s.byte(k)) }
+    l.open = true
+}
+
+/// A run that starts and ends at ASCII marks, taken in one piece.
+pub fn Lex.put_run(mut l: Lex, s: str, from: u64, to: u64) {
+    let end = std.num.min(to, s.len())
+    // An escaped accented letter can leave a run starting inside it: then go byte by byte.
+    if !s.is_char_boundary(from) || !s.is_char_boundary(end) {
+        l.put_range(s, from, end)
+        return
+    }
+    l.buf.push_str(s[from..end])
+    l.open = true
+}
+
+pub fn Lex.end_word(mut l: Lex) {
+    if !l.open { return }
+    let w = Word { text: text_of(l.buf), var: l.var, glob: l.glob }
+    match l.expect {
+        .Arg => { l.cur.words.push(move w) },
+        .Write => { l.cur.outs.push(Out { target: move w, append: false }) },
+        .Append => { l.cur.outs.push(Out { target: move w, append: true }) },
+        .Read => { l.cur.ins.push(move w) },
+        .Text => { l.cur.body = w.text.clone() },
+    }
+    l.buf.clear()
+    l.open = false
+    l.var = false
+    l.glob = false
+    l.expect = .Arg
+}
+
+pub fn Lex.end_cmd(mut l: Lex, sep: Sep) {
+    l.end_word()
+    l.expect = .Arg
+    let c = std.mem.replace(mut l.cur, Cmd {})
+    let held = !l.waiting.is_empty() && l.waiting[l.waiting.len() - 1].cmd == l.cmds.len()
+    if c.words.is_empty() && c.outs.is_empty() && c.ins.is_empty() && c.subs.is_empty() && c.body.is_empty() && !held { return }
+    c.sep = sep
+    c.enters = l.entering
+    l.entering = 0
+    l.cmds.push(move c)
+}
+
+/// Gives each waiting heredoc its body and returns where the commands carry on.
+pub fn Lex.take_bodies(mut l: Lex, s: str, from: u64) -> u64 {
+    let at = from
+    for w in l.waiting {
+        let body = heredoc_body(s, at, w.delim.word, w.delim.dash)
+        // Both ends are line starts, so no character is cut.
+        if w.cmd < l.cmds.len() { l.cmds[w.cmd].body = s[at..body.end].clone() }
+        at = body.next
+    }
+    l.waiting.clear()
+    at
+}
+
+/// `$$` at `i`. Returns where to read on.
+pub fn Lex.dollar(mut l: Lex, s: str, i: u64) -> u64 {
+    l.var = true
+    if at_byte(s, i + 1) == '{' {
+        // `${size/ /x}` is one word. One holding a command is read on as usual.
+        let end = i + 2
+        while end < s.len() && s.byte(end) != '}' && s.byte(end) != '`' && !(s.byte(end) == '$' && at_byte(s, end + 1) == '(') && s.byte(end) != '\n' { end += 1 }
+        if at_byte(s, end) == '}' {
+            l.put_range(s, i, end + 1)
+            return end + 1
+        }
+    }
+    if at_byte(s, i + 1) != '(' {
+        l.put('$')
+        return i + 1
+    }
+    let end = close_paren(s, i + 2)
+    // `$$((` is arithmetic, not a command.
+    if at_byte(s, i + 2) != '(' { l.keep_sub(s, i + 2, end) }
+    l.put('$')
+    end + 1
+}
+
+pub fn Lex.keep_sub(mut l: Lex, s: str, from: u64, to: u64) {
+    let end = std.num.min(to, s.len())
+    // Both ends are ASCII marks or the end of the text.
+    if from < end { l.cur.subs.push(s[from..end].clone()) }
+}
+
+pub fn Lex.tick(mut l: Lex, s: str, i: u64) -> u64 {
+    let end = close_tick(s, i + 1)
+    l.keep_sub(s, i + 1, end)
+    l.var = true
+    l.put('$')
+    end + 1
+}
+
+pub fn Lex.double_quoted(mut l: Lex, s: str, from: u64) -> u64 {
+    l.open = true
+    let i = from
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '"' { return i + 1 }
+        if c == '\\' {
+            let n = at_byte(s, i + 1)
+            if n == '"' || n == '\\' || n == '$' || n == '`' { l.put(n) } else if n != '\n' { l.put_range(s, i, i + 2) }
+            i += 2
+        } else if c == '$' {
+            i = l.dollar(s, i)
+        } else if c == '`' {
+            i = l.tick(s, i)
+        } else {
+            let end = i + 1
+            while end < s.len() && s.byte(end) != '"' && s.byte(end) != '\\' && s.byte(end) != '$' && s.byte(end) != '`' { end += 1 }
+            l.put_run(s, i, end)
+            i = end
+        }
+    }
+    i
+}
+
+/// Splits `text`. Anything past a megabyte, or past 20,000 commands, is not looked at.
+priv fn split_shell(text: str) -> Vec<Cmd> {
+    let s: view str = text[0..text.floor_char_boundary(std.num.min(text.len(), MAX_TEXT))]
+    let l = Lex { buf: std.bytes.Bytes.new() }
+    let i = 0u64
+    while i < s.len() && l.cmds.len() < MAX_CMDS { i = lex_step(mut l, s, i) }
+    l.end_cmd(.Next)
+    let done = std.mem.replace(mut l.cmds, [])
+    done
+}

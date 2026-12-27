@@ -1,0 +1,162 @@
+namespace lookout.screen
+
+test "home lists sessions needing you first, then working, then resting" {
+    let text = screen_at(started(usual()), 80, 24)
+    let shop = text.find("◆ Shop")?
+    let garden = text.find(" Garden ")?
+    let blog = text.find("○ Blog")?
+    assert shop < garden && garden < blog
+    // Each group is headed by its state in words, so a glyph never stands alone.
+    assert text.find("Needs you ─")? < shop && text.find("Working ─")? < garden && text.find("Resting ─")? < blog
+    assert shows(text, "output tokens") && shows(text, "1 helper working")
+}
+
+test "two panes show the selected session's helpers beside the list" {
+    let s = started(usual())
+    key(mut s, 'j')
+    let text = screen_at(s, 100, 30)
+    assert shows(text, "Helpers") && shows(text, "Find slow pages") && shows(text, "Quiet")
+}
+
+test "a session waiting for you says what it wants to do, not that it is doing it" {
+    assert shows(screen_at(started(usual()), 100, 30), "Wants to read notes.md")
+}
+
+test "the helper page shows the job, the timeline and the quiet sentence" {
+    let s = started(usual())
+    key(mut s, 'j')
+    key(mut s, terminal.KEY_RIGHT)
+    key(mut s, 'j')
+    key(mut s, 'j')
+    key(mut s, terminal.KEY_RIGHT)
+    let text = screen_at(s, 80, 24)
+    assert shows(text, "Compare libraries")
+    assert shows(text, "Quiet for 6 min. This can be normal during long work.")
+    assert shows(text, "Searching the web") && shows(text, "still running")
+    key(mut s, terminal.KEY_ESCAPE)
+    key(mut s, terminal.KEY_ESCAPE)
+    assert s.page is .Sessions && shows(screen_at(s, 80, 24), "◆ Shop")
+}
+
+test "a finished helper is not shown as still running" {
+    let s = started([a_session(1, "Garden", .Working, [a_helper("h1", "Old job", .Finished, "Reading a.txt", false)])])
+    update(mut s, .PickHelper("h1"))
+    assert !shows(screen_at(s, 80, 24), "still running")
+}
+
+test "the browser page names both helpers sharing a tab and admits its limit" {
+    let sessions = usual()
+    sessions[0].warnings = [lookout.model.TabWarning { tab: 7, first: "Find slow pages", second: "Compare libraries", at_ns: NOW_NS, no_tab: false }]
+    sessions[0].helpers[0].facts.tab_uses = [lookout.model.TabUse { call_id: "c", who: "Find slow pages", tab: 7, start_ns: NOW_NS - 5000000000, end_ns: 0 }]
+    let s = started(sessions)
+    key(mut s, 'b')
+    let text = screen_at(s, 160, 50)
+    assert shows(text, "Two helpers in Garden may be using the same tab: Find slow pages and Compare")
+    assert shows(text, "used tab 7") && shows(text, "5 sec ago")
+    assert shows(text, "Lookout can't see every browser problem.")
+}
+
+test "the browser page explains a call that named no tab" {
+    let sessions = usual()
+    sessions[0].warnings = [lookout.model.TabWarning { tab: 0, first: "Find slow pages", second: "Compare libraries", at_ns: NOW_NS, no_tab: true }]
+    let s = started(sessions)
+    key(mut s, 'b')
+    assert shows(screen_at(s, 160, 50), "opened a page without saying which tab while another was browsing")
+}
+
+test "an empty browser page says nothing was seen" {
+    let s = started(usual())
+    key(mut s, 'b')
+    assert shows(screen_at(s, 80, 24), "No recent browser activity seen.")
+}
+
+test "help explains quiet and tokens, and scrolls to the end" {
+    let s = started(usual())
+    key(mut s, '?')
+    assert shows(screen_at(s, 80, 24), "Quiet isn't broken")
+    for _ in 0..90 { key(mut s, terminal.KEY_DOWN) }
+    let end = screen_at(s, 80, 24)
+    assert shows(end, "After /clear the count starts again") && shows(end, "anything for you.")
+    // Too far up for the last screen now, so read the whole page, wide enough not to wrap.
+    let whole = ""
+    for l in help_lines(500) { whole.push("${text_of(l)}\n") }
+    assert shows(whole, "isn't your bill") && shows(whole, "how much of your limit is left")
+    assert shows(whole, "Helpers that were still working then are counted only until they finish.")
+    key(mut s, terminal.KEY_UP)
+    assert !(screen_at(s, 80, 24) == end)
+}
+
+test "details switch to the full phrase and back" {
+    let s = started(usual())
+    assert !shows(screen_at(s, 100, 30), "[full]")
+    key(mut s, 'd')
+    assert shows(screen_at(s, 100, 30), "[full]")
+    key(mut s, 'd')
+    assert !shows(screen_at(s, 100, 30), "[full]")
+}
+
+test "before the first look the screen says it is looking" {
+    assert shows(screen_at(State.new(""), 80, 24), "Looking at your Claude sessions")
+}
+
+test "no sessions gives a way to start one" {
+    assert shows(screen_at(started([]), 80, 24), "No Claude sessions are open")
+}
+
+test "a reading problem and a missing log are both said out loud" {
+    let sessions = usual()
+    sessions[1].log_found = false
+    let snap = a_snapshot(sessions)
+    snap.problem = "I can't find Claude's session list."
+    let s = State.new("%99")
+    update(mut s, .Looked(snap))
+    let text = screen_at(s, 100, 30)
+    assert shows(text, "I can't find Claude's session list.")
+    assert shows(text, "I can see this session but not its activity")
+}
+
+test "unreadable log lines are mentioned" {
+    let sessions = usual()
+    sessions[1].facts.bad_lines = 3
+    assert shows(screen_at(started(sessions), 160, 50), "couldn't be read (3 lines)")
+}
+
+test "files that could not be read are counted, with paths only when details are on" {
+    let snap = a_snapshot(usual())
+    snap.unread = ["/home/x/one.jsonl", "/home/x/two.jsonl"]
+    let s = State.new("%99")
+    update(mut s, .Looked(snap))
+    let calm = screen_at(s, 160, 50)
+    assert shows(calm, "I couldn't read 2 of Claude's files") && !shows(calm, "one.jsonl")
+    key(mut s, 'd')
+    assert shows(screen_at(s, 160, 50), "/home/x/one.jsonl")
+    key(mut s, 'b')
+    assert shows(screen_at(s, 160, 50), "I couldn't read 2 of Claude's files")
+}
+
+test "an unreadable list with no sessions does not claim nothing is open" {
+    let snap = a_snapshot([])
+    snap.unread = ["/home/x/1.json"]
+    let s = State.new("%99")
+    update(mut s, .Looked(snap))
+    let text = screen_at(s, 80, 24)
+    assert shows(text, "I couldn't read 1 of Claude's files") && !shows(text, "No Claude sessions are open")
+}
+
+test "activity from an unreadable file is marked as possibly old" {
+    let sessions = usual()
+    sessions[0].facts.read = .Unreadable
+    sessions[0].helpers[0].facts.read = .Unreadable
+    let s = started(sessions)
+    key(mut s, 'j')
+    let text = screen_at(s, 160, 50)
+    assert shows(text, "May be out of date: Reading notes.md")
+    assert shows(text, "May be out of date: Reading gallery.ts")
+}
+
+test "a working glyph changes between looks" {
+    let s = started(usual())
+    let before = screen_at(s, 80, 24)
+    update(mut s, .Looked(a_snapshot(usual())))
+    assert !(screen_at(s, 80, 24) == before)
+}

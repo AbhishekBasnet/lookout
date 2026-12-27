@@ -1,0 +1,72 @@
+namespace lookout.model
+
+test "a session status from claude becomes a state and anything new is unknown" {
+    assert session_state("busy") is .Working
+    assert session_state("waiting") is .NeedsYou
+    assert session_state("idle") is .Resting
+    assert session_state("") is .Unknown
+    assert session_state("Busy") is .Unknown
+}
+
+test "a helper counts as working until it has been silent for five minutes" {
+    for age in [0u64, 59, 60, 299] {
+        assert helper_state(.Unmarked, .ToolCall, age, .Working) is .Working
+        assert helper_state(.Unmarked, .Text, age, .Resting) is .Working
+    }
+    assert helper_state(.Unmarked, .ToolCall, 300, .Working) is .Quiet
+    assert helper_state(.Unmarked, .ToolCall, 300, .NeedsYou) is .Quiet
+    assert helper_state(.Unmarked, .ToolCall, 300, .Unknown) is .Quiet
+    assert helper_state(.Unmarked, .ToolCall, 300, .Resting) is .Ended
+}
+
+test "what claude wrote down about a helper wins over its age" {
+    assert helper_state(.Finished, .ToolCall, 0, .Working) is .Finished
+    assert helper_state(.Finished, .Interrupted, 0, .Working) is .Finished
+    assert helper_state(.Stopped, .ToolCall, 0, .Working) is .Stopped
+    assert helper_state(.Unmarked, .Interrupted, 0, .Working) is .Stopped
+}
+
+test "waiting words depend on what is being waited for" {
+    assert waiting_words("permission prompt") == "waiting for your OK"
+    assert waiting_words("input needed") == "has a question for you"
+    assert waiting_words("user question") == "has a question for you"
+    assert waiting_words("") == "needs you"
+}
+
+test "ages change unit exactly at a minute an hour and a day" {
+    assert age_words(0) == "0 sec"
+    assert age_words(59) == "59 sec"
+    assert age_words(60) == "1 min"
+    assert age_words(3599) == "59 min"
+    assert age_words(3600) == "1 hr 0 min"
+    assert age_words(86399) == "23 hr 59 min"
+    assert age_words(86400) == "1 day"
+    assert age_words(172799) == "1 day"
+    assert age_words(172800) == "2 days"
+}
+
+test "counts are shortened from a thousand and from a million" {
+    assert count_words(0) == "0"
+    assert count_words(999) == "999"
+    assert count_words(1000) == "1.0k"
+    assert count_words(999999) == "999.9k"
+    assert count_words(1000000) == "1.0M"
+}
+
+test "a time in the future is age zero" {
+    assert seconds_between(5000000000, 1000000000) == 0
+    assert seconds_between(1000000000, 1000000000) == 0
+    assert seconds_between(1000000000, 2999999999) == 1
+}
+
+test "now words say thinking once the last call has answered" {
+    let f = LogFacts {}
+    assert now_words(f, false) == "Nothing yet"
+    assert last_words(f, false) == "nothing yet"
+    f.steps.push(Step { call_id: "1", at_ns: 1, say: Phrase { plain: "short", full: "long" }, done: false })
+    assert now_words(f, false) == "short"
+    assert now_words(f, true) == "long"
+    f.steps[0].done = true
+    assert now_words(f, false) == "Thinking"
+    assert last_words(f, true) == "long"
+}

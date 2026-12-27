@@ -1,0 +1,49 @@
+/// PURPOSE  Gather every agent's browser calls in one session and ask the rules about them.
+/// WHY      The rules compare names, so agents must be told apart here: several helpers are
+///          often given the same job description.
+/// EFFECTS  none
+namespace lookout.reader
+
+priv const WARN_FOR_S: u64 = 600
+priv const MAIN_NAME: str = "The main session"
+
+priv struct Agent { name: str, loose_ns: i64, browser_ns: i64 }
+
+priv fn warnings_of(f: lookout.model.LogFacts, helpers: Vec<lookout.model.Helper>, now_ns: i64) -> Vec<lookout.model.TabWarning> {
+    let agents: Vec<Agent> = []
+    let uses: Vec<lookout.model.TabUse> = []
+    add_agent(MAIN_NAME.clone(), f, mut agents, mut uses)
+    for h in helpers { add_agent(distinct_name(h, helpers), h.facts, mut agents, mut uses) }
+    let out = lookout.model.shared_tabs(uses, now_ns)
+    for i in 0..agents.len() {
+        for j in 0..agents.len() {
+            if i == j { continue }
+            if lookout.model.loose_call(agents[i].name, agents[i].loose_ns, agents[j].name, agents[j].browser_ns) is .Some(w) { out.push(w) }
+        }
+    }
+    out.retain { w => lookout.model.seconds_between(w.at_ns, now_ns) < WARN_FOR_S }
+    out
+}
+
+priv fn add_agent(move name: str, f: lookout.model.LogFacts, mut agents: Vec<Agent>, mut uses: Vec<lookout.model.TabUse>) {
+    for u in f.tab_uses {
+        let named = u.clone()
+        named.who = name.clone()
+        uses.push(named)
+    }
+    agents.push(Agent { name, loose_ns: f.loose_ns, browser_ns: f.browser_ns })
+}
+
+/// The job, numbered "(2)" and so on when others share it. Numbered by id, which never
+/// changes, so a helper keeps its number as the list is re-sorted.
+priv fn distinct_name(h: lookout.model.Helper, all: Vec<lookout.model.Helper>) -> str {
+    let number = 1u64
+    let shared = false
+    for other in all {
+        if other.job == h.job && other.id != h.id {
+            shared = true
+            if other.id.cmp(h.id) is .Less { number += 1 }
+        }
+    }
+    if shared { "${h.job} ($number)" } else { h.job.clone() }
+}

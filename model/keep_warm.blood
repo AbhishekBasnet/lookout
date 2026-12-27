@@ -1,0 +1,44 @@
+/// PURPOSE  When Lookout may offer to keep a conversation warm, what it sends, and about what
+///          that uses.
+/// WHY      The offer (screen/), the sending (action/) and the reading back (reader/) must agree
+///          on these, and all of it can be tested without a computer to look at.
+/// RULES    Only ever one short message, and only when the person asks for it. The figure is an
+///          estimate. Never offer it for a session that is busy, waiting or already cold.
+/// EFFECTS  none
+namespace lookout.model
+
+/// One line, because a line break would be typed as a key. The reader leaves it out of "You asked".
+pub const KEEP_WARM_MESSAGE: str = "Keeping this conversation ready. Please reply only: ok. Do not start or continue any work."
+
+/// Tokens the message itself adds, and those of the reply. Both small and rounded up.
+priv const ADDED: u64 = 100
+priv const REPLY: u64 = 20
+
+/// Why the button is there, or why it isn't. When several hold, the first in this order counts.
+@derive(Copy, Eq, Show)
+pub enum WarmOffer { Paused, HelpersBusy, NotResting, NotWarm, NoPane, Ready }
+
+pub fn warm_offer(x: Session, now_ns: i64) -> WarmOffer {
+    if !(x.state is .Resting) { return .NotResting }
+    if seconds_between(now_ns, x.facts.limit_ends_ns) > 0 { return .Paused }
+    // It carries on by itself when they finish, which keeps it warm anyway.
+    if x.facts.awaited_helpers > 0 { return .HelpersBusy }
+    let warm = match x.cache {
+        .Warm { left_s: _ } => true,
+        .RunningOut { left_s: _ } => true,
+        .NotKnown => false,
+        .NothingSaved => false,
+        .Shortened => false,
+        .InUse => false,
+        .ProbablyCold => false,
+        .Cold { since_s: _ } => false,
+    }
+    if !warm { return .NotWarm }
+    if x.pane.is_empty() { .NoPane } else { .Ready }
+}
+
+/// About what one message uses: the whole conversation read again from the cache.
+pub fn keep_warm_cost(x: Session) -> str {
+    if x.facts.context == 0 { return "not known" }
+    cost_words(spend_of(x.facts.setup.model, Usage { reread: x.facts.context, stored_long: ADDED, written: REPLY }))
+}

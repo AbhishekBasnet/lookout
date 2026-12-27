@@ -1,0 +1,51 @@
+namespace lookout.screen
+
+priv const NASTY: str = "ok\x1b]52;c;ZXZpbA==\x07\x1b[2J\u{9b}31m\u{9d}0;pwn\u{9c}\u{202e}gpj\u{2066}\r\n\tend"
+
+priv fn assert_harmless(s: State) {
+    for (cols, rows) in [(80u16, 24u16), (160u16, 50u16)] {
+        let app = tui.TestApp.new<lookout.model.Msg>(cols, rows)
+        app.draw { mut v => draw(s, mut v) }
+        for i in 0..rows.to_u64() { assert !terminal.has_term_hazard(app.row(i)) }
+        let sent = app.ansi_str()
+        assert !shows(sent, "]52;") && !shows(sent, "0;pwn") && !shows(sent, "\u{202e}") && !shows(sent, "\u{9b}")
+    }
+}
+
+test "escape codes, C1 controls and bidi overrides from files never reach the terminal" {
+    let helpers: Vec<lookout.model.Helper> = [a_helper("h1", NASTY, .Working, NASTY, false), a_helper("h2", NASTY, .Quiet, NASTY, false)]
+    let session = a_session(1, NASTY, .NeedsYou, helpers)
+    session.folder = NASTY.clone()
+    session.waiting_for = NASTY.clone()
+    session.facts.steps = [a_step(NASTY, 5, false)]
+    session.helpers[0].facts.tab_uses = [lookout.model.TabUse { call_id: "a", who: NASTY.clone(), tab: 1, start_ns: NOW_NS, end_ns: 0 }]
+    session.warnings = [lookout.model.TabWarning { tab: 1, first: NASTY.clone(), second: NASTY.clone(), at_ns: NOW_NS, no_tab: false }]
+    let deed = a_deed("d", 60, NASTY, NASTY, [.Project], true, .Dangerous, NASTY)
+    session.facts.deeds = [deed.clone()]
+    session.helpers[0].facts.risky = [deed]
+    session.facts.visits = [a_visit(NASTY, .Changed, 3)]
+    session.programs = [lookout.model.Program { pid: 9, name: NASTY.clone(), age_s: 5 }]
+    let snap = a_snapshot([session])
+    snap.problem = NASTY.clone()
+    snap.unread = [NASTY.clone()]
+    let s = State.new("%99")
+    update(mut s, .Looked(snap))
+    assert_harmless(s)
+    key(mut s, 'd')
+    assert_harmless(s)
+    key(mut s, terminal.KEY_ENTER)
+    update(mut s, .Jumped(NASTY.clone()))
+    assert_harmless(s)
+    update(mut s, .PickHelper("h1"))
+    assert_harmless(s)
+    key(mut s, 'b')
+    assert_harmless(s)
+}
+
+test "very long text is cut without splitting a character" {
+    let long = ""
+    for _ in 0..600 { long.push("é写") }
+    let s = started([a_session(1, long, .Working, [a_helper("h1", long, .Working, long, false)])])
+    update(mut s, .PickHelper("h1"))
+    assert shows(screen_at(s, 80, 24), "é写")
+}

@@ -1,0 +1,54 @@
+namespace lookout.reader
+
+priv fn named(line: str) -> str { program_name(line.split("|"), "comm") }
+
+test "a script is named, and nothing after it" {
+    assert named("python3|server.py|--password=hunter2") == "python3 server.py"
+    assert named("/usr/bin/node|/home/a/app/node_modules/.bin/vite|--token|abc") == "node vite"
+    assert named("/usr/bin/python3.15|-u|-B|/srv/run.py") == "python3.15 run.py"
+    assert named("python3|-m|http.server|8000") == "python3 -m http.server"
+    assert named("bash|-eu|./build.sh|secret") == "bash build.sh"
+    assert named("bun|run|dev") == "bun dev"
+    assert named("-zsh") == "zsh"
+}
+
+test "other programs show only their name" {
+    assert named("cargo|test|--token|abc") == "cargo"
+    assert named("/usr/bin/curl|-H|Authorization: x") == "curl"
+    assert named("postgres: admin shop 10.0.0.1") == "postgres"
+}
+
+test "when the script is not certain, no argument is shown" {
+    assert named("python3|-c|print('hunter2')") == "python3"
+    assert named("node|-e|secret") == "node"
+    assert named("python3|-W|hunter2|x.py") == "python3"
+    assert named("node|--require|hunter2|x.js") == "node"
+    assert named("deno|run|https://x.test/a.ts") == "deno"
+    assert named("ruby|a=hunter2") == "ruby"
+    assert named("python3|-m") == "python3"
+}
+
+test "package tools rewrite their title, which may hold more than the task" {
+    assert named("npm run dev --key=hunter2") == "npm run dev"
+    assert named("npm|run|build|--|hunter2") == "npm run build"
+    assert named("yarn start") == "yarn start"
+    assert named("npm exec hunter2") == "npm"
+}
+
+test "no command line, or one with odd characters, falls back to the short name" {
+    assert program_name([], "kworker") == "kworker"
+    assert program_name(["\u{1b}[31m"], "sh") == "sh"
+    assert program_name([], "\u{1b}[31m") == "a program"
+}
+
+test "shells that only wrap a command, and other Claudes" {
+    assert is_wrapper(["/usr/bin/zsh", "-c", "source /h/.claude/shell-snapshots/s.sh && eval 'x'"])
+    assert is_wrapper(["sh", "-c", "vite"])
+    assert is_wrapper(["_"])
+    assert !is_wrapper(["bash", "build.sh", "-c"])
+    assert !is_wrapper(["python3", "-c", "x"])
+    assert is_claude(["claude", "-p"])
+    assert is_claude(["/h/.local/share/claude/versions/2.1.358"])
+    assert is_claude(["node", "/x/@anthropic-ai/claude-code/cli.js"])
+    assert !is_claude(["python3", "claude.py"])
+}

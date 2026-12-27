@@ -1,0 +1,66 @@
+/// PURPOSE  Apply a message: new data, a finished jump, or a click.
+/// WHY      The only way data enters the screen, so cleaning happens here.
+/// EFFECTS  none
+namespace lookout.screen
+
+pub fn update(mut s: State, move msg: lookout.model.Msg) {
+    take_size(mut s)
+    match move msg {
+        // Only before the first look; a late message is ignored.
+        .Loading { steps } => if s.shown is .None { loading_arrived(mut s, move steps) },
+        .Looked { snap } => looked(mut s, move snap),
+        .Versions { report } => version_arrived(mut s, move report),
+        .Jumped { note } => jump_done(mut s, note),
+        .PickSession { pid } => pick_session(mut s, pid),
+        .PickHelper { id } => pick_helper(mut s, id),
+        .PickTab { index } => show_tab(mut s, index),
+        .PressedJump => ask_to_jump(mut s),
+        .PressedOpen => go_in(mut s),
+        .PressedBack => leave(mut s),
+        .PressedKeepWarm => press_keep_warm(mut s),
+        .KeptWarm { note } => keep_warm_done(mut s, note),
+    }
+}
+
+priv fn looked(mut s: State, move snap: lookout.model.Snapshot) {
+    let fresh = move snap
+    clean_snapshot(mut fresh)
+    let gone = gone_since(s, fresh)
+    s.loading = []
+    s.beat += 1
+    take_look(mut s, move fresh)
+    settle_cursor(mut s)
+    settle_page(mut s, gone)
+}
+
+/// In the list a second click opens the page. On a session's page only the needs-you bar names
+/// another session, and like N it shows that one's page.
+priv fn pick_session(mut s: State, pid: u64) {
+    s.notice = .Nothing
+    let chosen = s.page is .Sessions && cursor_pid(s) is .Some(now) && now == pid
+    let on_page = s.page is .Session { pid: _ } | .Helper { pid: _, id: _ }
+    if chosen || on_page { return open_session(mut s, pid) }
+    go_home(mut s)
+    select_session(mut s, pid)
+}
+
+priv fn pick_helper(mut s: State, id: str) {
+    let owner: Option<u64> = .None
+    for x in sessions_of(s) {
+        if helper_index(x, id) is .Some(_) {
+            owner = .Some(x.pid)
+            break
+        }
+    }
+    if owner is .Some(pid) {
+        s.notice = .Nothing
+        open_helper(mut s, pid, id)
+    }
+}
+
+priv fn show_tab(mut s: State, index: u64) {
+    s.notice = .Nothing
+    if index == 1 { if !(s.page is .Browser) { go_to(mut s, .Browser) } }
+    else if index == 2 { if !(s.page is .Help) { go_to(mut s, .Help) } }
+    else { go_home(mut s) }
+}

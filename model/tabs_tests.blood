@@ -1,0 +1,62 @@
+namespace lookout.model
+
+priv const SECOND: i64 = 1000000000
+
+priv fn call(who: str, tab: u64, start_s: i64, end_s: i64) -> TabUse {
+    TabUse { call_id: "$who$start_s", who: who.clone(), tab, start_ns: start_s * SECOND, end_ns: end_s * SECOND }
+}
+
+priv fn count(uses: Vec<TabUse>, now_s: i64) -> u64 { shared_tabs(uses, now_s * SECOND).len() }
+
+test "two agents whose calls on one tab overlap get a warning" {
+    let found = shared_tabs([call("b", 7, 15, 30), call("a", 7, 10, 20)], 40 * SECOND)
+    assert found.len() == 1
+    assert found[0].first == "a"
+    assert found[0].second == "b"
+    assert found[0].tab == 7
+    assert found[0].at_ns == 15 * SECOND
+}
+
+test "one handoff between agents is no warning" {
+    assert count([call("a", 1, 10, 11), call("a", 1, 12, 13), call("b", 1, 20, 21), call("b", 1, 30, 31)], 100) == 0
+}
+
+test "going back and forth within two minutes warns" {
+    assert count([call("a", 1, 10, 11), call("b", 1, 20, 21), call("a", 1, 130, 131)], 200) == 1
+}
+
+test "coming back after more than two minutes does not warn" {
+    assert count([call("a", 1, 10, 11), call("b", 1, 20, 21), call("a", 1, 131, 132)], 200) == 0
+}
+
+test "agents on different tabs are no warning" {
+    assert count([call("a", 1, 10, 20), call("b", 2, 10, 20)], 30) == 0
+}
+
+test "one agent alone never warns" {
+    assert count([call("a", 1, 10, 20), call("a", 1, 15, 25), call("a", 1, 16, 0)], 30) == 0
+}
+
+test "a call that has not answered yet still overlaps a new one" {
+    assert count([call("a", 1, 10, 0), call("b", 1, 60, 61)], 70) == 1
+}
+
+test "a call that never answered stops counting after five minutes" {
+    assert count([call("a", 1, 10, 0), call("b", 1, 309, 310)], 320) == 1
+    assert count([call("a", 1, 10, 0), call("b", 1, 311, 312)], 320) == 0
+    assert count([call("a", 1, 10, 0), call("b", 1, 100000, 100001)], 100002) == 0
+}
+
+test "there is one warning per tab and it is the newest" {
+    let found = shared_tabs([call("a", 1, 10, 100), call("b", 1, 20, 30), call("c", 1, 40, 50)], 200 * SECOND)
+    assert found.len() == 1
+    assert found[0].second == "c"
+}
+
+test "a call naming no tab warns only when the other agent used the browser within a minute" {
+    assert loose_call("a", 0, "b", 5 * SECOND) is .None
+    assert loose_call("a", 5 * SECOND, "b", 0) is .None
+    assert loose_call("a", 100 * SECOND, "b", 40 * SECOND) is .Some(_)
+    assert loose_call("a", 40 * SECOND, "b", 100 * SECOND) is .Some(_)
+    assert loose_call("a", 101 * SECOND, "b", 40 * SECOND) is .None
+}

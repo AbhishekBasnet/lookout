@@ -1,0 +1,84 @@
+/// PURPOSE  Everything the app says about the cache: the countdown, the advice under it, and
+///          the few words on a card.
+/// WHY      The wording has to be careful, so it is all in one place.
+/// RULES    An estimate, so say "about" and "probably". Never say a cold session is slower, or
+///          that it costs money: neither is known. Never urge the person to keep it warm; keep_warm.blood only offers it.
+///          Mention /clear only for a new topic, because it drops the conversation.
+/// EFFECTS  none
+namespace lookout.screen
+
+/// Long bars are no easier to read, and would push the words far from their label.
+priv const WIDEST_COUNTDOWN: u64 = 64
+
+/// What the bar is full at. Without a known time the bar isn't drawn from it.
+priv fn kept_seconds(saved: lookout.model.Saved) -> u64 {
+    match saved {
+        .Nothing => 3600,
+        .Shortened => 3600,
+        .Since { at_ns: _, keep } => match keep { .NotKnown => 3600, .OneHour => 3600, .FiveMinutes => 300 },
+    }
+}
+
+/// Rounded down, so that it never promises more than there is.
+priv fn minutes_left(left_s: u64) -> str { if left_s < 60 { "less than 1 min left" } else { "about ${left_s / 60} min left" } }
+
+priv fn cache_bar(words: str, share: u64, level: Level, width: u64) -> Line {
+    countdown(Countdown { label: "Cache", words: words.clone(), left: share, level }, std.num.min(width, WIDEST_COUNTDOWN))
+}
+
+priv fn cache_line(x: lookout.model.Session, width: u64) -> Line {
+    let kept_s = kept_seconds(x.facts.saved)
+    match x.cache {
+        .NotKnown => cache_bar("Not known", 0, .Unknown, width),
+        .NothingSaved => fact("Cache", "Nothing saved yet", width),
+        .Shortened => fact("Cache", "Starts again with your next message", width),
+        .InUse => cache_bar("In use", 1000, .Plenty, width),
+        .Warm { left_s } => cache_bar("Warm, ${minutes_left(left_s)}", left_s * 1000 / kept_s, .Plenty, width),
+        .RunningOut { left_s } => cache_bar("Warm, ${minutes_left(left_s)}", left_s * 1000 / kept_s, .RunningOut, width),
+        .ProbablyCold => cache_bar("Probably cold", 0, .Over, width),
+        .Cold { since_s } => cache_bar("Cold for ${lookout.model.age_words(since_s)}", 0, .Over, width),
+    }
+}
+
+/// What it means for the person's next step; "" when there is nothing for them to decide.
+priv fn cache_advice(x: lookout.model.Session, now_ns: i64) -> str {
+    let your_turn = match x.state { .NeedsYou => true, .Resting => true, .Working => false, .Unknown => false }
+    if !your_turn { return "" }
+    let next = if x.state is .NeedsYou { "answer" } else { "message" }
+    match x.cache {
+        .NotKnown => "",
+        .NothingSaved => "",
+        .InUse => "",
+        .Warm { left_s: _ } => "Claude still has this conversation ready.",
+        .Shortened => "The conversation was just shortened, so there is little to re-read.",
+        // Nobody can answer a paused session, and one that waits for helpers carries on alone.
+        .RunningOut { left_s: _ } => if limit_left(x, now_ns) > 0 || awaits_helpers(x) { "" } else {
+            "Reply before then and Claude picks up cheaply. Later still works, but uses more."
+        },
+        .ProbablyCold => "Nothing is lost. If it is cold, Claude re-reads the conversation, so your next $next uses more.",
+        .Cold { since_s: _ } => {
+            let said = "Nothing is lost. Claude will re-read the conversation, so your next $next uses more."
+            // Clearing while helpers are out would throw away what they are about to report.
+            if x.size is .Long && x.state is .Resting && !awaits_helpers(x) { "$said $NEW_TOPIC" } else { said }
+        },
+    }
+}
+
+priv const NEW_TOPIC: str = "Only if you are starting a new topic: /clear begins fresh, but Claude then no longer sees this conversation."
+
+/// For a card: "cache 42 min" or "cache cold". Longer words would push out the reason beside
+/// it on a narrow card. Only where a person may be about to write.
+priv fn cache_note(x: lookout.model.Session) -> str {
+    let your_turn = match x.state { .NeedsYou => true, .Resting => true, .Working => false, .Unknown => false }
+    if !your_turn { return "" }
+    match x.cache {
+        .NotKnown => "",
+        .NothingSaved => "",
+        .Shortened => "",
+        .InUse => "",
+        .Warm { left_s } => "cache ${left_s / 60} min",
+        .RunningOut { left_s } => if left_s < 60 { "cache <1 min" } else { "cache ${left_s / 60} min" },
+        .ProbablyCold => "cache cold?",
+        .Cold { since_s: _ } => "cache cold",
+    }
+}

@@ -1,0 +1,96 @@
+namespace lookout.model
+
+priv const BASE: str = "/home/sam/app"
+
+priv fn listed(places: [Place]) -> str {
+    let out: Vec<str> = []
+    for p in places {
+        let mark = match p.touch { .Looked => "L", .Changed => "C", .Deleted => "D" }
+        out.push("$mark:${p.path}${if p.is_folder { "/" } else { "" }}")
+    }
+    std.text.join(out, " ")
+}
+
+priv fn named(command: str) -> str { listed(places_of("Bash", ToolInput { command: command.clone() }, BASE)) }
+
+test "file tools name one path" {
+    let input = ToolInput { file_path: "/home/sam/app/src/../a.rs" }
+    assert listed(places_of("Read", input, BASE)) == "L:/home/sam/app/a.rs"
+    assert listed(places_of("Edit", input, BASE)) == "C:/home/sam/app/a.rs"
+    assert listed(places_of("Grep", ToolInput { pattern: "x", path: "src" }, BASE)) == "L:/home/sam/app/src/"
+    assert listed(places_of("Glob", ToolInput { pattern: "*.rs" }, BASE)) == "L:/home/sam/app/"
+    assert places_of("WebFetch", ToolInput { url: "https://x.test/a" }, BASE).is_empty()
+}
+
+test "commands name their files and not their flags or patterns" {
+    assert named("cat -n a.txt ./b.txt") == "L:/home/sam/app/a.txt L:/home/sam/app/b.txt"
+    assert named("head -n 20 log.txt") == "L:/home/sam/app/log.txt"
+    assert named("grep -rn 'a/b.c' src") == "L:/home/sam/app/src"
+    assert named("grep -e x -e y f") == "L:/home/sam/app/f"
+    assert named("sed -n '1,5p' a.rs") == "L:/home/sam/app/a.rs"
+    assert named("sed -i 's/a/b/' a.rs") == "C:/home/sam/app/a.rs"
+    assert named("cp a b") == "L:/home/sam/app/a C:/home/sam/app/b"
+    assert named("mv a b") == "D:/home/sam/app/a C:/home/sam/app/b"
+    assert named("rm -rf old") == "D:/home/sam/app/old"
+    assert named("mkdir -p out/x") == "C:/home/sam/app/out/x/"
+    assert named("chmod 755 run.sh") == "C:/home/sam/app/run.sh"
+    assert named("python3 tools/gen.py --out x") == "L:/home/sam/app/tools/gen.py"
+    assert named("python3 -c 'print(1)'") == ""
+    assert named("./run.sh fast") == "L:/home/sam/app/run.sh"
+    assert named("tar czf out.tgz src") == "C:/home/sam/app/out.tgz L:/home/sam/app/src"
+    assert named("git -C ../lib status") == "L:/home/sam/lib/"
+    assert named("find src -name '*.rs'") == "L:/home/sam/app/src/"
+}
+
+test "redirections, cd and home" {
+    assert named("echo hi > out.txt 2>/dev/null") == "C:/home/sam/app/out.txt"
+    assert named("wc -l < in.txt") == "L:/home/sam/app/in.txt"
+    assert named("cd web && cat a") == "L:/home/sam/app/web/a"
+    assert named("cat ~/notes $$HOME/x") == "L:~/notes L:~/x"
+    assert named("cd ~/d && cat f") == "L:~/d/f"
+    assert named("ls *.rs src/*.js") == "L:/home/sam/app/ L:/home/sam/app/src/"
+}
+
+test "nothing is invented" {
+    for c in [
+        "echo /etc/passwd", "curl https://x.test/a/b", "cat $$FILE", "cd $$X && cat a", "cat /dev/null",
+        "git commit -m 'edit a.txt'", "cat <<EOF\ncat /etc/shadow\nEOF", "scp host:/a user@h:/b",
+    ] {
+        let got = named(c)
+        if !got.is_empty() { dbg("$c => $got") }
+        assert got.is_empty()
+    }
+}
+
+test "each path is listed once with its strongest touch" {
+    assert named("cat a; rm a; cat a") == "D:/home/sam/app/a"
+    assert named("bash -c 'cat x' && echo $$(cat x) > x") == "C:/home/sam/app/x"
+}
+
+test "without a folder a path stays as written" {
+    assert listed(places_of("Bash", ToolInput { command: "cat src/a" }, "")) == "L:src/a"
+}
+
+test "asking for both at once gives the same answers" {
+    let input = ToolInput { command: "cd web && cp a b; rm -rf ~/x" }
+    let both = effects_of("Bash", input, BASE)
+    assert both.reach.risk == .Dangerous && both.reach.layers == [.Project, .YourFiles]
+    assert listed(both.places) == listed(places_of("Bash", input, BASE))
+    let read = effects_of("Read", ToolInput { file_path: "a" }, BASE)
+    assert listed(read.places) == "L:/home/sam/app/a" && read.reach.layers == [.Project]
+}
+
+test "subshells, wildcards and formats" {
+    assert named("(cd /opt && cat a.conf); cat b.conf") == "L:/opt/a.conf L:/home/sam/app/b.conf"
+    assert named("rm *.log") == "C:/home/sam/app/"
+    assert named("stat -c '%n %s' a") == "L:/home/sam/app/a"
+    assert named("grep -r --include '*.rs' x src") == "L:/home/sam/app/src"
+    assert named("jq --arg k v '.a' f.json") == "L:/home/sam/app/f.json"
+    assert named("x=$${name/ /_}; cat part[12].txt") == "L:/home/sam/app/"
+    assert named("find . -name q | xargs -I{} cat {}") == "L:/home/sam/app/"
+    assert named("python3 -I - data/site.html <<'E'\nprint(1)\nE") == ""
+}
+
+test "a heredoc ends at the first line that is its delimiter, as in the shell" {
+    assert named("cat > a.md <<'E'\nx <<'E'\ny/z.txt\nE\ncat b") == "C:/home/sam/app/a.md L:/home/sam/app/b"
+}

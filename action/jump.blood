@@ -1,0 +1,44 @@
+/// PURPOSE  Take the person's own tmux screen to the pane of a chosen session.
+/// WHY      The only code that changes anything outside Lookout. It gathers facts, lets
+///          plan.blood decide, then runs one tmux command.
+/// RULES    The switch and a short "ignore keys" message go in one tmux command, so there
+///          is no moment in which a second Enter can reach the Claude session and approve
+///          something (measured on tmux 3.8). It covers MESSAGE_MS only: a key held down
+///          or pressed again after that does get through.
+/// EFFECTS  std.sys.Fs (read only), std.sys.Process (tmux), std.sys.Clock
+namespace lookout.action
+
+priv const MESSAGE_MS: str = "1500"
+
+/// "" on success, otherwise one plain sentence for the person.
+pub fn jump(home: str, own_pane: str, pid: u64, proc_start: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    try {
+        attempt(home, own_pane, pid, proc_start)?
+        ""
+    } catch {
+        e => sentence(e)
+    }
+}
+
+priv fn attempt(home: str, own_pane: str, pid: u64, proc_start: str) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refusal } {
+    let target = find_target(home, pid, proc_start)?
+    if own_pane.is_empty() { fail .LookoutOutsideTmux }
+    let .Some(panes) = run(["tmux", "list-panes", "-a", "-F", PANE_FORMAT]) else { fail .TmuxSilent }
+    let .Some(screens) = run(["tmux", "list-clients", "-F", CLIENT_FORMAT]) else { fail .TmuxSilent }
+    let now_s = (std.sys.Clock.wall().ns / 1000000000).to_u64()
+    let plan = plan_jump(own_pane, target, panes, screens, now_s)?
+    switch(plan)?
+}
+
+priv fn switch(plan: Plan) -> () needs { std.sys.Process, std.sys.Clock } fails { Refusal } {
+    let prefix = run(["tmux", "show-options", "-gv", "prefix"])
+    let bindings = run(["tmux", "list-keys", "-T", "prefix"])
+    let message = back_words(plan.way_back, prefix, bindings)
+    // A lone ";" makes tmux run both as one step, with no input handled in between.
+    // -N ignores keys until the message closes; -l shows the text as it is.
+    let done = run([
+        "tmux", "switch-client", "-c", plan.screen.clone(), "-t", plan.pane.clone(), ";",
+        "display-message", "-c", plan.screen.clone(), "-N", "-d", MESSAGE_MS, "-l", message,
+    ])
+    if done is .None { fail .SwitchRefused }
+}

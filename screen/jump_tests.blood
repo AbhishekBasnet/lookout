@@ -1,0 +1,75 @@
+namespace lookout.screen
+
+test "enter on a session orders one jump and ignores more until it answers" {
+    let s = started(usual())
+    key(mut s, terminal.KEY_ENTER)
+    assert take_order(mut s) is .Some(.Jump { pid: 2 })
+    assert shows(screen_at(s, 80, 24), "Going to Shop…")
+    key(mut s, terminal.KEY_ENTER)
+    update(mut s, .PressedJump)
+    assert take_order(mut s) is .None
+    update(mut s, .Jumped(""))
+    assert !shows(screen_at(s, 80, 24), "Going to")
+    key(mut s, terminal.KEY_ENTER)
+    assert take_order(mut s) is .Some(_)
+}
+
+test "a held enter key does not order a jump" {
+    let s = started(usual())
+    on_key(mut s, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_REPEAT })
+    assert take_order(mut s) is .None
+}
+
+test "a long note from the action is wrapped, not cut" {
+    let s = started(usual())
+    key(mut s, terminal.KEY_ENTER)
+    update(mut s, .Jumped("I could not switch to that session because its window seems to have closed, so please look for it on the screen yourself."))
+    let text = screen_at(s, 80, 24)
+    assert shows(text, "I could not switch") && shows(text, "yourself.")
+    assert shows(text, "Q Quit")
+}
+
+test "outside tmux no order is sent and the reason is given" {
+    let s = State.new("")
+    update(mut s, .Looked(a_snapshot(usual())))
+    key(mut s, terminal.KEY_ENTER)
+    assert take_order(mut s) is .None
+    assert shows(screen_at(s, 80, 24), "Lookout isn't inside tmux")
+}
+
+test "a session without a pane cannot be jumped to" {
+    let sessions = usual()
+    sessions[1].pane = ""
+    let s = started(sessions)
+    key(mut s, terminal.KEY_ENTER)
+    assert take_order(mut s) is .None
+    assert shows(screen_at(s, 80, 24), "Shop isn't in tmux")
+}
+
+test "a session with the same pane number is still ordered, as it may be in another tmux" {
+    let s = State.new("%2")
+    update(mut s, .Looked(a_snapshot(usual())))
+    key(mut s, terminal.KEY_ENTER)
+    assert take_order(mut s) is .Some(.Jump { pid: 2 })
+}
+
+test "enter goes to the session from its page, with a helper picked, and from the helper's page" {
+    let s = started(usual())
+    key(mut s, 'j')
+    for deeper in [terminal.KEY_RIGHT, terminal.KEY_DOWN, terminal.KEY_RIGHT] {
+        key(mut s, deeper)
+        assert shows(screen_at(s, 80, 24), "Enter Go to session")
+        key(mut s, terminal.KEY_ENTER)
+        assert take_order(mut s) is .Some(.Jump { pid: 1 })
+        key(mut s, terminal.KEY_ENTER)
+        assert take_order(mut s) is .None
+        update(mut s, .Jumped(""))
+    }
+}
+
+test "q quits, other keys and control chords do not" {
+    let s = started(usual())
+    assert !on_key(mut s, terminal.Event.Key { code: 'q', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+    assert !key(mut s, 'x')
+    assert key(mut s, 'q')
+}

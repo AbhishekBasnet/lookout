@@ -1,0 +1,44 @@
+/// PURPOSE  Check when keeping warm is offered and what it is said to use.
+/// WHY      An offer for a busy or cold session would use tokens for nothing.
+/// EFFECTS  none
+namespace lookout.model
+
+priv const KW_NOW: i64 = 1000000000000
+
+priv fn kw_ready() -> Session {
+    let s = Session { pid: 1, proc_start: "1", id: "a", name: "n", folder: "f", state: .Resting, waiting_for: "", state_age_s: 0, pane: "%1", has_browser: false, log_found: true, facts: LogFacts {}, helpers: [], pulse: [], warnings: [] }
+    s.cache = .Warm { left_s: 600 }
+    s
+}
+
+test "a resting warm session in a pane is offered, also when running out" {
+    assert warm_offer(kw_ready(), KW_NOW) is .Ready
+    let s = kw_ready()
+    s.cache = .RunningOut { left_s: 30 }
+    assert warm_offer(s, KW_NOW) is .Ready
+}
+
+test "when several reasons hold, the first one counts" {
+    let s = kw_ready()
+    s.pane = ""
+    assert warm_offer(s, KW_NOW) is .NoPane
+    s.cache = .Cold { since_s: 5 }
+    assert warm_offer(s, KW_NOW) is .NotWarm
+    s.facts.awaited_helpers = 2
+    assert warm_offer(s, KW_NOW) is .HelpersBusy
+    s.facts.limit_ends_ns = KW_NOW + 60000000000
+    assert warm_offer(s, KW_NOW) is .Paused
+    s.state = .Working
+    assert warm_offer(s, KW_NOW) is .NotResting
+}
+
+test "the cost is that of reading the conversation again, if it can be known" {
+    let s = kw_ready()
+    assert keep_warm_cost(s) == "not known"
+    s.facts.setup.model = "claude-opus-5-6"
+    assert keep_warm_cost(s) == "not known"
+    s.facts.context = 200000
+    assert keep_warm_cost(s) == "about $$0.04"
+    s.facts.setup.model = "mystery"
+    assert keep_warm_cost(s) == "not known"
+}

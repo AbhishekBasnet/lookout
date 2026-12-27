@@ -1,0 +1,37 @@
+/// PURPOSE  Ask Linux about running programs through /proc.
+/// WHY      A session file can outlive its program, and process numbers get reused, so a pid
+///          alone proves nothing. The start time makes it certain.
+/// EFFECTS  std.sys.Fs (read only)
+namespace lookout.reader
+
+/// Fields after the program name in /proc/<pid>/stat; [1] is the parent, [19] the start time.
+priv fn stat_fields(pid: u64) -> Vec<str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read("/proc/$pid/stat") ?? []
+    // The name is in brackets and may itself contain spaces or brackets: cut after the last one.
+    let close: u64 = if std.bytes.rfind_byte(raw, 41u8) is .Some(x) { x } else { return [] }
+    if close + 2 >= raw.len() { return [] }
+    std.text.from_utf8_lossy(raw[close + 2..raw.len()]).split(" ")
+}
+
+pub fn is_running(pid: u64, proc_start: str) -> bool needs { std.sys.Fs } {
+    let f = stat_fields(pid)
+    f.len() > 19 && (proc_start.is_empty() || f[19] == proc_start)
+}
+
+/// True when `ancestor` is `pid` or one of its parents.
+pub fn runs_inside(pid: u64, ancestor: u64) -> bool needs { std.sys.Fs } {
+    let at = pid
+    for _ in 0..32 {
+        if at == ancestor { return true }
+        if at <= 1 { return false }
+        let f = stat_fields(at)
+        if f.len() < 2 { return false }
+        at = std.num.parse_u64(f[1]) ?? 0
+    }
+    false
+}
+
+priv fn has_browser(pid: u64) -> bool needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read("/proc/$pid/cmdline") ?? []
+    std.text.contains(std.text.from_utf8_lossy(raw), "--chrome")
+}

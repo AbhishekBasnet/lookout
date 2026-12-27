@@ -1,0 +1,41 @@
+/// PURPOSE  The file lists kept between looks: rebuilt when they must be, never mixed up by H.
+/// WHY      A list reused wrongly would show old files, or real names while they are hidden.
+/// EFFECTS  none
+namespace lookout.screen
+
+priv fn visited(path: str) -> Vec<lookout.model.Session> {
+    let x = a_session(1, "Garden", .Working, [])
+    x.facts.visits = [lookout.model.Visit { path: path.clone(), touch: .Changed, is_folder: false, times: 1, at_ns: NOW_NS }]
+    [move x]
+}
+
+priv fn listed(s: State, pid: u64) -> str {
+    let out = ""
+    if s.files.get_view(pid) is .Some(found) { for r in found.rows { out.push("${r.folder}${r.name};") } }
+    out
+}
+
+test "a path that changes with the same count and time still rebuilds the list" {
+    let s = started(visited("~/work/Garden/one.txt"))
+    assert listed(s, 1) == "one.txt;"
+    update(mut s, .Looked(a_snapshot(visited("~/work/Garden/two.txt"))))
+    assert listed(s, 1) == "two.txt;"
+    update(mut s, .Looked(a_snapshot(visited("~/work/Garden/two.txt"))))
+    assert listed(s, 1) == "two.txt;"
+}
+
+test "H changes every list at once, and it stays so over new looks" {
+    let s = started(visited("~/work/Garden/one.txt"))
+    key(mut s, 'h')
+    assert !shows(listed(s, 1), "one.txt")
+    update(mut s, .Looked(a_snapshot(visited("~/work/Garden/two.txt"))))
+    assert !shows(listed(s, 1), "two.txt") && find_session(s, 1) is .Some(x) && x.name == "Session 1"
+    key(mut s, 'h')
+    assert listed(s, 1) == "two.txt;" && find_session(s, 1) is .Some(y) && y.name == "Garden"
+}
+
+test "a closed session's lists are dropped" {
+    let s = started(visited("~/work/Garden/one.txt"))
+    update(mut s, .Looked(a_snapshot([])))
+    assert !s.files.contains(1) && !s.proven.contains(1)
+}

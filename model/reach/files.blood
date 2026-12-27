@@ -1,0 +1,79 @@
+/// PURPOSE  Judge looking at, writing to and deleting one spot.
+/// WHY      The same three questions come up for tools, redirections and dozens of commands.
+/// RULES    Deleting inside a temporary folder is ordinary; emptying the whole of it is Careful. Build leftovers in the project
+///          are Careful. Any other whole folder deleted without asking is Dangerous.
+/// EFFECTS  none
+namespace lookout.model
+
+priv fn touch_zone(mut f: Found, zone: Zone) {
+    match zone {
+        .Temp | .Project | .ProjectRoot => f.touch(.Project),
+        .Home | .InHome | .Elsewhere | .Root => f.touch(.YourFiles),
+        .System => f.touch(.System),
+        .Device => f.touch(.Hardware),
+        .Null | .Unknown => {},
+    }
+}
+
+priv fn look_at(mut f: Found, s: Spot) {
+    touch_zone(mut f, s.zone)
+    if s.secret {
+        f.secret = true
+        f.careful("Reads a file that holds passwords or keys")
+    }
+}
+
+/// Where a shell startup file or a key is the real one, not a copy kept in a project.
+priv fn in_account(zone: Zone) -> bool {
+    match zone {
+        .Home | .InHome | .System | .Root => true,
+        .Null | .Temp | .Project | .ProjectRoot | .Elsewhere | .Device | .Unknown => false,
+    }
+}
+
+/// `over` is true if what was there is replaced.
+priv fn write_to(mut f: Found, s: Spot, over: bool) {
+    if s.zone == .Null { return }
+    f.changes = true
+    touch_zone(mut f, s.zone)
+    if s.startup && in_account(s.zone) { f.danger("Changes files that run by themselves or control who can log in") }
+    match s.zone {
+        .Device => f.danger("Writes straight onto a disk or device, which can erase it"),
+        .System | .Root => f.danger("Changes the computer's own system files"),
+        .Home | .InHome | .Elsewhere => f.careful(if over { "Writes over a file outside the project" } else { "Changes files outside the project" }),
+        .Project | .ProjectRoot => { if s.secret { f.careful("Changes a file that holds passwords or keys") } },
+        .Temp | .Null | .Unknown => {},
+    }
+}
+
+priv fn delete(mut f: Found, s: Spot, whole: bool, forced: bool) {
+    if s.zone == .Null { return }
+    f.changes = true
+    touch_zone(mut f, s.zone)
+    if s.zone == .Temp {
+        // Scratch files are meant to be thrown away.
+        if s.top { f.careful("Deletes everything in the temporary folder") }
+        return
+    }
+    if in_account(s.zone) && (s.startup || s.secret) { f.danger("Deletes a file that sets up your account or holds keys") }
+    if s.zone == .System || s.zone == .Device { f.danger("Deletes the computer's own system files"); return }
+    if !whole {
+        if s.wild && (s.zone == .Root || s.zone == .Home) { f.danger("Deletes many files from your home folder or the whole computer") }
+        f.careful("Deletes files")
+        return
+    }
+    match s.zone {
+        .Root => f.danger("Deletes everything on the computer it is allowed to"),
+        .Home => f.danger("Deletes your whole home folder"),
+        .ProjectRoot => f.danger("Deletes the whole project folder"),
+        .Unknown => f.danger("Deletes a folder whose name is only known when it runs"),
+        .Project => {
+            if s.build { f.careful("Deletes build leftovers") }
+            else if s.wild { f.danger("Deletes everything that matches a wildcard") }
+            else if forced { f.danger("Deletes a whole folder without asking") }
+            else { f.careful("Deletes a whole folder") }
+        },
+        .InHome | .Elsewhere => f.danger("Deletes a whole folder outside the project without asking"),
+        .System | .Device | .Temp | .Null => {},
+    }
+}

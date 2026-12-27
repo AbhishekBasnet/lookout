@@ -1,0 +1,72 @@
+/// PURPOSE  Who did each tool call, and how it turned out, over a session and all its helpers.
+/// WHY      The risk, reach and file parts of the session page must name agents and judge
+///          "still running" in the same way.
+/// RULES    A call without a result is only running while its agent is still at work, since a
+///          log can simply end. A refused call never ran.
+/// EFFECTS  none
+namespace lookout.screen
+
+priv const MAIN_AGENT: str = "Main session"
+
+@derive(Copy, Eq, Show)
+priv enum Outcome { Ran, Running, Waiting, NoResult, Failed, Refused, Blocked }
+
+priv struct Call { who: str, outcome: Outcome, deed: lookout.model.Deed }
+
+priv fn agent_name(job: str) -> str { if job.is_empty() { "A helper" } else { job.clone() } }
+
+priv fn outcome_of(d: lookout.model.Deed, open: Unfinished) -> Outcome {
+    match d.refusal {
+        .ByPerson => .Refused,
+        .ByRules => .Blocked,
+        .NotRefused => if d.failed {
+            .Failed
+        } else if d.done {
+            .Ran
+        } else {
+            match open { .Over => .NoResult, .Waiting => .Waiting, .Going { look: _ } => .Running }
+        },
+    }
+}
+
+/// False when the call was stopped before it did anything.
+priv fn happened(o: Outcome) -> bool {
+    match o { .Ran => true, .Running => true, .NoResult => true, .Failed => true, .Waiting => false, .Refused => false, .Blocked => false }
+}
+
+/// Every call of every agent, newest first. A risky one is often in both lists, and counts once.
+priv fn calls_of(s: State, x: lookout.model.Session) -> Vec<Call> {
+    let out: Vec<Call> = []
+    add_calls(MAIN_AGENT, unfinished_of_session(s, x), x.facts, mut out)
+    for h in x.helpers { add_calls(agent_name(h.job), unfinished_of_helper(s, h, x.state), h.facts, mut out) }
+    out.sort_by { a, b => b.deed.at_ns.cmp(a.deed.at_ns) }
+    out
+}
+
+priv fn add_calls(who: str, open: Unfinished, facts: lookout.model.LogFacts, mut out: Vec<Call>) {
+    let seen = Set.new<str>()
+    for d in facts.deeds {
+        let _ = seen.insert(d.call_id.clone())
+        out.push(Call { who: who.clone(), outcome: outcome_of(d, open), deed: d.clone() })
+    }
+    for d in facts.risky {
+        if !seen.contains(d.call_id) { out.push(Call { who: who.clone(), outcome: outcome_of(d, open), deed: d.clone() }) }
+    }
+}
+
+/// The exact command only with details on.
+priv fn said_of(s: State, d: lookout.model.Deed) -> str {
+    let said = if is_technical(s) { d.say.full.clone() } else { d.say.plain.clone() }
+    lookout.model.refused_words(said, d.refusal)
+}
+
+priv fn age_of(s: State, d: lookout.model.Deed) -> u64 { lookout.model.seconds_between(d.at_ns, now_of(s)) }
+
+/// `wrapped`, at most `most` rows, set in by `indent`.
+priv fn set_in(text: str, ink: tui.Color, indent: u64, most: u64, width: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for l in wrapped_up_to(text, ink, most, width - std.num.min(width, indent)) {
+        out.push(line([span(spaces(indent), ink), l.spans[1].clone()]))
+    }
+    out
+}

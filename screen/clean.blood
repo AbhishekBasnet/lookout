@@ -1,0 +1,107 @@
+/// PURPOSE  Make every piece of text read from files safe to print.
+/// WHY      This is the one place text is sanitised: `update` passes all arriving data
+///          through here, so no page has to remember to do it.
+/// RULES    No escape sequence, control character or bidi override survives. A new text
+///          field in the model that reaches the screen must be added here.
+/// EFFECTS  none
+namespace lookout.screen
+
+priv const LONGEST_TEXT: u64 = 800
+// Conversation excerpts are capped by the reader at 600 characters of up to 4 bytes each.
+priv const LONGEST_EXCERPT: u64 = 2500
+priv const STEPS_KEPT: u64 = 200
+
+priv fn clean_text(text: str) -> str { clean_up_to(text, LONGEST_TEXT) }
+
+/// Short, printable ASCII comes out of cleaning as it went in. Nearly all text is, and asking
+/// first saves copying a thousand paths every look.
+priv fn is_clean(text: str, longest: u64) -> bool {
+    if text.len() > longest { return false }
+    let bytes: [u8] = text
+    for b in bytes { if b < 32 || b > 126 { return false } }
+    true
+}
+
+priv fn clean_up_to(text: str, longest: u64) -> str {
+    if is_clean(text, longest) { return text.clone() }
+    let bytes = std.bytes.Bytes.new()
+    let cut = text.floor_char_boundary(std.num.min(text.len(), longest))
+    let head: str = text[0..cut].clone()
+    terminal.push_sanitized(mut bytes, head, false)
+    try { bytes.to_str()? } catch { std.Malformed { .. } => "(unreadable text)" }
+}
+
+/// `clean_text` in place.
+priv fn scrub(mut text: str) { scrub_up_to(mut text, LONGEST_TEXT) }
+
+priv fn scrub_up_to(mut text: str, longest: u64) {
+    if !is_clean(text, longest) { text = clean_up_to(text, longest) }
+}
+
+priv fn clean_phrase(mut p: lookout.model.Phrase) {
+    scrub(mut p.plain)
+    scrub(mut p.full)
+}
+
+priv fn clean_deed(mut d: lookout.model.Deed) {
+    clean_phrase(mut d.say)
+    scrub(mut d.reach.kind)
+    scrub(mut d.reach.why)
+}
+
+priv fn clean_facts(mut f: lookout.model.LogFacts) {
+    if f.steps.len() > STEPS_KEPT {
+        let first = f.steps.len() - STEPS_KEPT
+        let kept: Vec<lookout.model.Step> = []
+        let i = 0u64
+        for step in move std.mem.replace(mut f.steps, []) {
+            if i >= first { kept.push(move step) }
+            i += 1
+        }
+        f.steps = move kept
+    }
+    for i in 0..f.steps.len() { clean_phrase(mut f.steps[i].say) }
+    for i in 0..f.tab_uses.len() { scrub(mut f.tab_uses[i].who) }
+    scrub_up_to(mut f.talk.asked, LONGEST_EXCERPT)
+    scrub_up_to(mut f.talk.reply, LONGEST_EXCERPT)
+    scrub_up_to(mut f.talk.question, LONGEST_EXCERPT)
+    scrub(mut f.setup.model)
+    scrub(mut f.setup.effort)
+    scrub(mut f.setup.branch)
+    scrub(mut f.setup.version)
+    for i in 0..f.deeds.len() { clean_deed(mut f.deeds[i]) }
+    for i in 0..f.risky.len() { clean_deed(mut f.risky[i]) }
+    for i in 0..f.visits.len() { scrub(mut f.visits[i].path) }
+    // Only the reader needs these, and they come from files.
+    f.last_message = ""
+    f.requests = []
+}
+
+priv fn clean_session(mut x: lookout.model.Session) {
+    scrub(mut x.name)
+    scrub(mut x.folder)
+    scrub(mut x.waiting_for)
+    clean_facts(mut x.facts)
+    for i in 0..x.helpers.len() {
+        scrub(mut x.helpers[i].job)
+        scrub(mut x.helpers[i].kind)
+        clean_facts(mut x.helpers[i].facts)
+    }
+    for i in 0..x.programs.len() { scrub(mut x.programs[i].name) }
+    for i in 0..x.warnings.len() {
+        scrub(mut x.warnings[i].first)
+        scrub(mut x.warnings[i].second)
+    }
+}
+
+priv fn clean_versions(mut report: lookout.model.VersionReport) {
+    scrub(mut report.installed)
+    for i in 0..report.checks.len() { scrub(mut report.checks[i].what) }
+    for i in 0..report.notes.lines.len() { scrub(mut report.notes.lines[i]) }
+}
+
+priv fn clean_snapshot(mut snap: lookout.model.Snapshot) {
+    scrub(mut snap.problem)
+    for i in 0..snap.unread.len() { scrub(mut snap.unread[i]) }
+    for i in 0..snap.sessions.len() { clean_session(mut snap.sessions[i]) }
+}

@@ -1,0 +1,156 @@
+/// PURPOSE  Rules for programs that talk to other computers.
+/// WHY      This is where data leaves, and where scripts come from.
+/// RULES    This computer's own addresses are not the internet.
+/// EFFECTS  none
+namespace lookout.model
+
+priv const LOOKUPS: [str; 5] = ["ping", "dig", "nslookup", "host", "traceroute"]
+
+priv fn is_local(args: [Word]) -> bool {
+    for a in args {
+        for h in ["localhost", "127.0.0.1", "0.0.0.0", "[::1]"] { if a.text.contains(h) { return true } }
+    }
+    false
+}
+
+/// `host:path` or `user@host:path`, as scp and rsync write another computer.
+priv fn is_remote(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '/' { return false }
+        if c == ':' { return i > 0 }
+    }
+    false
+}
+
+priv fn net_rule(sh: Shell, run: Run, mut f: Found, depth: u64) -> bool {
+    let name: view str = run.name
+    let args: view [Word] = run.args.view_of()
+    if name == "curl" || name == "wget" || name == "http" || name == "xh" { web_rule(sh, run, mut f); return true }
+    if name == "gh" { gh_rule(args, mut f); return true }
+    if name_in(name, LOOKUPS) { f.touch(.Internet); f.changes = false; return true }
+    if name == "ssh" { ssh_rule(args, mut f, depth); return true }
+    if name == "scp" || name == "sftp" || name == "rsync" { transfer_rule(sh, run, mut f); return true }
+    if name == "nc" || name == "ncat" || name == "telnet" || name == "ftp" || name == "socat" {
+        if !is_local(args) { f.touch(.Internet); f.sends = true; f.careful("Opens a direct connection to another computer") }
+        return true
+    }
+    false
+}
+
+priv fn web_rule(sh: Shell, run: Run, mut f: Found) {
+    let args = run.args.clone()
+    let local = is_local(args)
+    if !local {
+        f.touch(.Internet)
+        f.downloads = true
+        f.sends = true
+    } else {
+        f.touch(.Project)
+    }
+    f.is_a(.Web)
+    let posts = false
+    let saves = false
+    let gets = has(args, "-G") || has(args, "--get")
+    for i in 0..args.len() {
+        let t: view str = args[i].text
+        let next = if i + 1 < args.len() { copy_word(args[i + 1]) } else { Word { text: "" } }
+        if name_in(t, ["-d", "--data", "--data-binary", "--data-raw", "--data-urlencode", "-F", "--form", "-T", "--upload-file", "--post-file", "--post-data", "--json"]) { posts = true }
+        if name_in(t, ["POST", "PUT", "DELETE", "PATCH"]) { posts = true }
+        if (t == "-T" || t == "--upload-file") && !next.text.is_empty() { look_at(mut f, spot_of(sh, next)) }
+        if t == "-o" || t == "--output" || t == "--output-document" || run.name == "wget" && t == "-O" {
+            saves = true
+            if next.text != "-" && !next.text.is_empty() {
+                write_to(mut f, spot_of(sh, next), true)
+                if !local { f.saved = next.text.clone() }
+            }
+        }
+        if attached(t) is .Some(file) { look_at(mut f, spot_of(sh, Word { text: file })) }
+    }
+    if gets { posts = false }
+    if !local && sends_key(args) { f.danger("May send passwords or keys over the internet") }
+    if posts && !local { f.careful("Sends information to a web address") }
+    f.changes = posts || saves || run.name == "wget" || short(args, 'O')
+}
+
+/// A variable named like a key, in the address or in what is sent. In a header or `-u` it
+/// is how one signs in, which is everyday.
+priv fn sends_key(args: [Word]) -> bool {
+    for i in 0..args.len() {
+        let before: view str = if i > 0 { args[i - 1].text } else { "" }
+        if name_in(before, ["-H", "--header", "-u", "--user", "-o", "--output", "-E", "--cert", "--key"]) { continue }
+        if args[i].var && names_a_key(args[i].text) { return true }
+    }
+    false
+}
+
+priv fn names_a_key(text: str) -> bool {
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) != '$' { i += 1; continue }
+        let start = if at_byte(text, i + 1) == '{' { i + 2 } else { i + 1 }
+        let end = start
+        while end < text.len() && is_name_byte(text.byte(end)) { end += 1 }
+        let name = lower(text[start..end].clone())
+        for k in ["key", "token", "secret", "passw"] { if name.contains(k) { return true } }
+        i = end + 1
+    }
+    false
+}
+
+/// `@file`, `name=@file` and `--post-file=file` send the file.
+priv fn attached(t: str) -> Option<str> {
+    if t.starts_with("--post-file=") { return .Some(t[12..t.len()].clone()) }
+    let at = 0u64
+    while at < t.len() && t.byte(at) != '@' { at += 1 }
+    if at < t.len() && (at == 0 || t.byte(at - 1) == '=') { return .Some(t[(at + 1)..t.len()].clone()) }
+    .None
+}
+
+priv fn ssh_rule(args: [Word], mut f: Found, depth: u64) {
+    f.touch(.Internet)
+    f.sends = true
+    f.careful("Runs commands on another computer")
+    let i = 0u64
+    while i < args.len() && args[i].text.starts_with("-") {
+        i += if name_in(args[i].text, ["-i", "-p", "-o", "-l", "-L", "-R", "-D", "-J", "-F"]) { 2 } else { 1 }
+    }
+    let line = ""
+    for k in (i + 1)..args.len() {
+        line.push(args[k].text)
+        line.push(" ")
+    }
+    if line.is_empty() { return }
+    // Only the harm carries over: its folders are the other computer's.
+    let there = Found {}
+    let other = shell_in("")
+    judge_line(mut other, line, mut there, depth + 1)
+    f.flag(there.risk, there.why)
+}
+
+priv fn transfer_rule(sh: Shell, run: Run, mut f: Found) {
+    let args: view [Word] = run.args.view_of()
+    let ops: Vec<Word> = []
+    let skip = false
+    for a in args {
+        if skip { skip = false; continue }
+        if run.name != "rsync" && (a.text == "-i" || a.text == "-P") || a.text == "-e" { skip = true; continue }
+        if !a.text.starts_with("-") { ops.push(copy_word(a)) }
+    }
+    let away = false
+    for a in ops { if is_remote(a.text) { away = true } }
+    for i in 0..ops.len() {
+        if is_remote(ops[i].text) { continue }
+        let s = spot_of(sh, ops[i])
+        if i + 1 < ops.len() || ops.len() == 1 { look_at(mut f, s) } else { write_to(mut f, s, true) }
+        if i + 1 == ops.len() && mentions(args, "--delete") {
+            if s.zone == .Project || s.zone == .Temp { f.careful("Deletes files that are not in the source") }
+            else { f.danger("Deletes files outside the project to match another folder") }
+        }
+    }
+    if away {
+        f.touch(.Internet)
+        f.careful("Copies files to or from another computer")
+        if !ops.is_empty() && is_remote(ops[ops.len() - 1].text) { f.sends = true }
+    }
+}

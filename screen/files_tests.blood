@@ -1,0 +1,133 @@
+namespace lookout.screen
+
+priv fn touched_session() -> lookout.model.Session {
+    let x = a_session(1, "Garden", .Working, [a_helper("h1", "Find slow pages", .Working, "Reading gallery.ts", false)])
+    x.facts.visits = [a_visit("/etc/hosts", .Looked, 500), a_visit("/home/ann/.config/app.toml", .Looked, 400), a_visit("/home/ann/work/Garden/src/upload.ts", .Changed, 300), a_visit("/home/ann/work/Garden/notes.md", .Looked, 200)]
+    x.helpers[0].facts.visits = [a_visit("/home/ann/work/Garden/src/upload.ts", .Changed, 100), a_visit("/home/ann/work/Garden/src/old.css", .Deleted, 90)]
+    x.facts.more_visits = 120
+    x
+}
+
+test "files are joined, grouped project first and marked" {
+    let s = started([touched_session()])
+    key(mut s, terminal.KEY_RIGHT)
+    let text = screen_at(s, 100, 120)
+    for part in ["Files and folders", "5 files", "1 changed · 1 deleted", "In the project", "src/", "✕ deleted  old.css", "■ changed  upload.ts ×2", "Main session +1",
+        "1 file was changed by more than one agent", "▲ Changed by Main session and Find slow pages", "~/.config/", "/etc/", "and 120 older ones"] { assert shows(text, part) }
+    let after = std.text.split_once(text, "In the project")?.after
+    assert shows(std.text.split_once(after, "Elsewhere in your home folder")?.after, "Elsewhere on the computer")
+}
+
+test "a long path keeps the file name in sight" {
+    let x = a_session(1, "Garden", .Working, [])
+    x.facts.visits = [a_visit("/srv/${std.text.repeat("deeper/", 30)}last/a-very-long-file-name-${std.text.repeat("x", 90)}-end.json", .Looked, 5)]
+    let s = started([x])
+    key(mut s, terminal.KEY_RIGHT)
+    let text = screen_at(s, 80, 80)
+    assert shows(text, "-end.json") && shows(text, "deeper/last/")
+}
+
+/// Redrawn every second, so thousands of paths must stay quick.
+test "five thousand files draw quickly" {
+    let x = a_session(1, "Garden", .Working, [a_helper("h1", "Find slow pages", .Working, "Reading gallery.ts", false)])
+    for i in 0..5000i64 { x.facts.visits.push(a_visit("/home/ann/work/Garden/src/part${i % 40}/file$i.ts", .Looked, i)) }
+    for i in 0..2000i64 { x.helpers[0].facts.visits.push(a_visit("/home/ann/work/Garden/src/part${i % 40}/file$i.ts", .Changed, i)) }
+    let s = started([x])
+    key(mut s, terminal.KEY_RIGHT)
+    for _ in 0..10 { assert shows(screen_at(s, 160, 50), "5000 files") }
+}
+
+/// A session whose file list makes the left panel far the longer one.
+priv fn long_left() -> lookout.model.Session {
+    let x = touched_session()
+    for i in 0..200i64 { x.facts.visits.push(a_visit("/home/ann/work/Garden/pics/p${1000 + i}.jpg", .Looked, i)) }
+    x
+}
+
+priv fn sized(x: lookout.model.Session, cols: u32, rows: u32) -> State {
+    let s = started([x.clone()])
+    let _ = on_key(mut s, terminal.Event.Resize { cols, rows, width: 0, height: 0, inband: false })
+    key(mut s, terminal.KEY_RIGHT)
+    s
+}
+
+test "F goes to the files and back to the top, and does nothing in the list" {
+    for (cols, rows) in [(80u16, 24u16), (100u16, 30u16), (160u16, 50u16)] {
+        let s = sized(long_left(), cols.to_u32(), rows.to_u32())
+        key(mut s, 'f')
+        assert shows(screen_at(s, cols, rows), "Files and folders")
+        key(mut s, 'F')
+        assert s.scroll == 0
+    }
+    let s = started([long_left()])
+    key(mut s, 'f')
+    assert s.scroll == 0 && s.page is .Sessions
+    key(mut s, '?')
+    assert shows(screen_at(s, 100, 70), "jump to Files and folders")
+    assert shows(screen_at(sized(long_left(), 100, 30), 100, 30), "F Files")
+}
+
+test "with two panels the files are on the left, and the longer panel scrolls to its end" {
+    let s = sized(long_left(), 160, 50)
+    key(mut s, 'f')
+    for row in screen_at(s, 160, 50).split("\n") {
+        if shows(row, "Files and folders") {
+            assert columns_of(std.text.split_once(row, "Files and folders")?.before) < 80
+        }
+    }
+    // F has lit the files' panel already; Tab twice would be the other one.
+    assert s.side is .Left
+    for _ in 0..12 { key(mut s, terminal.KEY_PAGE_DOWN) }
+    assert shows(screen_at(s, 160, 50), "and 120 older ones")
+}
+
+test "picking a helper keeps it in sight without moving a longer left panel for nothing" {
+    let s = sized(long_left(), 160, 50)
+    key(mut s, terminal.KEY_TAB)
+    key(mut s, terminal.KEY_PAGE_DOWN)
+    key(mut s, terminal.KEY_PAGE_DOWN)
+    key(mut s, terminal.KEY_PAGE_DOWN)
+    let before = s.scroll
+    assert before > 40
+    key(mut s, terminal.KEY_TAB)
+    key(mut s, terminal.KEY_DOWN)
+    assert chosen_row(s, 160, 50, "Find slow pages")
+    assert s.scroll == before
+}
+
+test "every spelling of one path is one row, and two agents writing it still clash" {
+    let x = a_session(1, "Garden", .Working, [a_helper("h1", "Find slow pages", .Working, "Reading a", false)])
+    x.facts.visits = [a_visit("/home/ann/notes/todo.md", .Changed, 50), a_visit("/home/ann/work/Garden/a.txt", .Looked, 40), a_visit("$$HOME/notes/todo.md", .Looked, 30), a_visit("/home/ann/notes/", .Looked, 20)]
+    x.helpers[0].facts.visits = [a_visit("~//notes/todo.md", .Changed, 10), a_visit("$${HOME}/notes", .Looked, 9), a_visit("/home/ann//work/Garden/a.txt", .Looked, 8)]
+    let s = started([x])
+    key(mut s, terminal.KEY_RIGHT)
+    for hidden in [false, true] {
+        if hidden { key(mut s, 'h') }
+        let text = screen_at(s, 100, 120)
+        assert shows(text, "2 files · 1 changed") && shows(text, "1 file was changed by more than one agent")
+    }
+}
+
+test "without a home folder to go by, paths stay as they are" {
+    let x = a_session(1, "Garden", .Working, [])
+    x.folder = "/srv/app"
+    x.facts.visits = [a_visit("~/a.txt", .Looked, 5), a_visit("/srv/app//b.txt", .Looked, 4), a_visit("/srv/app/b.txt", .Looked, 3)]
+    let s = started([x])
+    key(mut s, terminal.KEY_RIGHT)
+    let text = screen_at(s, 100, 70)
+    assert shows(text, "2 files") && shows(text, "~/") && shows(text, "a.txt") && shows(text, "b.txt ×2")
+}
+
+/// A real terminal sends no size when the app starts.
+test "F works at the size last drawn, without a resize event" {
+    let s = started([long_left()])
+    key(mut s, terminal.KEY_RIGHT)
+    for (cols, rows) in [(160u16, 50u16), (100u16, 30u16)] {
+        let _ = screen_at(s, cols, rows)
+        key(mut s, 'f')
+        let text = screen_at(s, cols, rows)
+        assert shows(std.text.split_once(text, "Files and folders")?.after, "In the project")
+        key(mut s, 'f')
+        assert s.scroll == 0
+    }
+}

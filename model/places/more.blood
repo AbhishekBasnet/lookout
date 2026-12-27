@@ -1,0 +1,125 @@
+/// PURPOSE  Files named by `find`, scripts, `git`, archives and downloads.
+/// WHY      Apart from places/args.blood so each file stays small: these read their own way.
+/// EFFECTS  none
+namespace lookout.model
+
+priv fn more_places(sh: Shell, run: Run, mut seen: Seen) {
+    let name: view str = run.name
+    let args: view [Word] = run.args.view_of()
+    if name == "find" { find_places(sh, args, mut seen) }
+    else if name == "git" { git_places(sh, args, mut seen) }
+    else if name == "tar" { tar_places(sh, args, mut seen) }
+    else if name == "zip" || name == "unzip" { zip_places(sh, run, mut seen) }
+    else if name == "curl" || name == "wget" { web_places(sh, run, mut seen) }
+    else if name == "scp" || name == "rsync" { transfer_places(sh, run, mut seen) }
+    else if name == "dd" {
+        for a in args {
+            if a.text.starts_with("if=") { name_place(sh, mut seen, Word { text: a.text[3..a.text.len()].clone() }, .Looked, false) }
+            if a.text.starts_with("of=") { name_place(sh, mut seen, Word { text: a.text[3..a.text.len()].clone() }, .Changed, false) }
+        }
+    } else if name_in(name, SHELLS) || language(name).is_some() {
+        script_place(sh, args, mut seen)
+    }
+}
+
+/// The script file given to a shell or a language. What follows it may not be files.
+priv fn script_place(sh: Shell, args: [Word], mut seen: Seen) {
+    let file = script_file(args, false)
+    if file.contains(".") || file.contains("/") { name_place(sh, mut seen, Word { text: file }, .Looked, false) }
+}
+
+priv fn find_places(sh: Shell, args: [Word], mut seen: Seen) {
+    let removes = has(args, "-delete")
+    for a in args {
+        if a.text.starts_with("-") || a.text == "!" || a.text == "(" { break }
+        name_place(sh, mut seen, a, if removes { .Deleted } else { .Looked }, true)
+    }
+}
+
+priv fn git_places(sh: Shell, args: [Word], mut seen: Seen) {
+    let at = sh.inner()
+    let i = 0u64
+    while i < args.len() && args[i].text.starts_with("-") {
+        if args[i].text == "-C" && i + 1 < args.len() {
+            name_place(at, mut seen, args[i + 1], .Looked, true)
+            let to: Vec<Word> = [copy_word(args[i + 1])]
+            change_folder(mut at, to)
+        }
+        i += if args[i].text == "-C" || args[i].text == "-c" { 2 } else { 1 }
+    }
+    if i >= args.len() { return }
+    let verb: view str = args[i].text
+    if verb == "rm" || verb == "add" {
+        let done = if verb == "rm" { Touch.Deleted } else { Touch.Looked }
+        for k in (i + 1)..args.len() { if !args[k].text.starts_with("-") { name_place(at, mut seen, args[k], done, false) } }
+        return
+    }
+    // Elsewhere only what follows `--` is surely a file.
+    let touch = if verb == "checkout" || verb == "restore" { Touch.Changed } else { Touch.Looked }
+    let files = false
+    for k in (i + 1)..args.len() {
+        if files { name_place(at, mut seen, args[k], touch, false) }
+        if args[k].text == "--" { files = true }
+    }
+}
+
+priv fn tar_places(sh: Shell, args: [Word], mut seen: Seen) {
+    if args.is_empty() { return }
+    // `tar czf`: the letters may come without a dash.
+    let letters: view str = args[0].text
+    let bundled = !letters.starts_with("--")
+    let creates = has(args, "--create") || bundled && letters.contains("c")
+    let extracts = has(args, "--extract") || bundled && letters.contains("x")
+    let archive = value_of(args, "-f")
+    let from = if letters.starts_with("-") { 0u64 } else { 1u64 }
+    if bundled && letters.ends_with("f") && args.len() > 1 {
+        archive = .Some(copy_word(args[1]))
+        from = 2
+    }
+    if archive is .Some(w) { name_place(sh, mut seen, w, if creates { .Changed } else { .Looked }, false) }
+    if value_of(args, "-C") is .Some(w) { name_place(sh, mut seen, w, if extracts { .Changed } else { .Looked }, true) }
+    if !creates || from >= args.len() { return }
+    for a in file_args("tar", args[from..args.len()]) { name_place(sh, mut seen, a, .Looked, false) }
+}
+
+priv fn zip_places(sh: Shell, run: Run, mut seen: Seen) {
+    let ops = file_args(run.name, run.args)
+    if ops.is_empty() { return }
+    if run.name == "unzip" {
+        name_place(sh, mut seen, ops[0], .Looked, false)
+        if value_of(run.args, "-d") is .Some(w) { name_place(sh, mut seen, w, .Changed, true) }
+        return
+    }
+    name_place(sh, mut seen, ops[0], .Changed, false)
+    for i in 1..ops.len() { name_place(sh, mut seen, ops[i], .Looked, false) }
+}
+
+priv fn web_places(sh: Shell, run: Run, mut seen: Seen) {
+    let args = run.args.clone()
+    for i in 0..args.len() {
+        let t: view str = args[i].text
+        if i + 1 < args.len() && (t == "-o" || t == "--output" || t == "--output-document" || run.name == "wget" && t == "-O") {
+            name_place(sh, mut seen, args[i + 1], .Changed, false)
+        }
+        if i + 1 < args.len() && (t == "-T" || t == "--upload-file") { name_place(sh, mut seen, args[i + 1], .Looked, false) }
+        // An `@` inside a web address or a mail address is not a file.
+        if t.contains("://") { continue }
+        if attached(t) is .Some(file) { name_place(sh, mut seen, Word { text: file }, .Looked, false) }
+    }
+}
+
+/// Only the files on this computer: `host:path` is on another.
+priv fn transfer_places(sh: Shell, run: Run, mut seen: Seen) {
+    let ops: Vec<Word> = []
+    let skip = false
+    for a in run.args {
+        if skip { skip = false; continue }
+        if run.name == "scp" && (a.text == "-i" || a.text == "-P" || a.text == "-o") || a.text == "-e" { skip = true; continue }
+        if !a.text.starts_with("-") { ops.push(copy_word(a)) }
+    }
+    for i in 0..ops.len() {
+        if is_remote(ops[i].text) { continue }
+        let target = i + 1 == ops.len() && ops.len() > 1
+        name_place(sh, mut seen, ops[i], if target { .Changed } else { .Looked }, false)
+    }
+}

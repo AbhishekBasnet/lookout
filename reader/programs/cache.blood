@@ -1,0 +1,80 @@
+/// PURPOSE  Remember each program's ports between looks, and decide when to ask Linux again.
+/// WHY      The tables in /proc/net take about 2 ms to read, too much for every look. They are
+///          read at most once per look, for all sessions together: every 5 seconds, or after
+///          3 when a program has appeared, so a busy session starting command after command
+///          can't force a read each time. A program is asked about once it is 2 seconds old;
+///          anything shorter is not a server.
+/// EFFECTS  std.sys.Fs (reads /proc only)
+namespace lookout.reader
+
+priv const AGAIN_NS: i64 = 5000000000
+priv const SOONEST_NS: i64 = 3000000000
+priv const OLD_ENOUGH_S: u64 = 2
+
+/// `start` tells a program from a later one given the same number.
+priv struct KeptPorts { start: u64, ports: Vec<u64> }
+
+priv struct PortCache {
+    held: std.Map<u64, KeptPorts>,
+    // Start times of the programs met during the look now running.
+    seen: std.Map<u64, u64>,
+    // When the tables were last read, and when every program was last asked about; 0 is never.
+    read_ns: i64 = 0,
+    all_ns: i64 = 0,
+}
+
+priv fn new_port_cache() -> PortCache {
+    PortCache { held: std.Map.new<u64, KeptPorts>(), seen: std.Map.new<u64, u64>() }
+}
+
+priv fn meet_program(mut c: PortCache, pid: u64, start: u64) {
+    c.seen.insert(pid, start)
+}
+
+/// True when `ns` is long enough ago; also when the clock has been set back.
+priv fn is_past(then_ns: i64, wait_ns: i64, now_ns: i64) -> bool {
+    then_ns == 0 || now_ns < then_ns || now_ns - then_ns >= wait_ns
+}
+
+priv fn knows(c: PortCache, pid: u64) -> bool {
+    if c.held.get_view(pid) is .Some(h) { return c.seen.lookup(pid) == Option<u64>.Some(h.start) }
+    false
+}
+
+/// Put ports on every session's programs, reading Linux's tables only when it is time, and
+/// forget the programs that were not met in this look.
+priv fn fill_ports(mut sessions: Vec<lookout.model.Session>, now_ns: i64, mut c: PortCache) needs { std.sys.Fs } {
+    let ready: Vec<u64> = []
+    let appeared = false
+    for s in sessions {
+        for p in s.programs {
+            if p.age_s < OLD_ENOUGH_S { continue }
+            ready.push(p.pid)
+            if !knows(c, p.pid) { appeared = true }
+        }
+    }
+    let due = is_past(c.read_ns, AGAIN_NS, now_ns) || (appeared && is_past(c.read_ns, SOONEST_NS, now_ns))
+    let all = due && is_past(c.all_ns, AGAIN_NS, now_ns)
+    let listening = std.Map.new<u64, u64>()
+    if due && !ready.is_empty() {
+        listening = listening_sockets()
+        c.read_ns = now_ns
+        if all { c.all_ns = now_ns }
+    }
+    let held = std.Map.new<u64, KeptPorts>()
+    for pid in ready {
+        let start = c.seen.lookup(pid) ?? 0
+        if due && (all || !knows(c, pid)) {
+            held.insert(pid, KeptPorts { start, ports: ports_of(pid, listening) })
+        } else if knows(c, pid) {
+            if c.held.remove(pid) is .Some(h) { held.insert(pid, move h) }
+        }
+    }
+    c.held = held
+    c.seen = std.Map.new<u64, u64>()
+    for s in mut sessions {
+        for p in mut s.programs {
+            if c.held.get_view(p.pid) is .Some(h) { p.ports = h.ports.clone() }
+        }
+    }
+}

@@ -1,0 +1,77 @@
+/// PURPOSE  Guard against slow scrolling coming back.
+/// WHY      Counts allocations, not time: the same on a busy computer as on an idle one, and a
+///          page made again or a session copied again shows up as thousands of them.
+/// EFFECTS  none
+namespace lookout.screen
+
+/// A working session with 60 helpers. Every session has this many files, so that whichever is
+/// highlighted in the list is a heavy one to copy.
+priv fn busy(files: i64) -> Vec<lookout.model.Session> {
+    let out = usual()
+    for i in 0..60u64 { out[0].helpers.push(a_helper("n$i", "Job number $i", .Finished, "Reading part $i", true)) }
+    for x in 0..out.len() {
+        for i in 0..files { out[x].facts.visits.push(a_visit("/home/ann/work/Garden/src/part${i % 30}/file$i.ts", .Changed, i)) }
+    }
+    out
+}
+
+/// Allocations and bytes asked for by each thing a person can make the screen do.
+@derive(Copy)
+priv struct Cost { wheel: u64, wheel_bytes: u64, build: u64, build_bytes: u64, arrow: u64, look: u64 }
+
+priv fn frame(mut s: State, mut app: tui.TestApp<lookout.model.Msg>, cols: u16, rows: u16) {
+    prepare(mut s, cols.to_u64(), rows.to_u64())
+    let _ = app.draw { mut v => draw(s, mut v) }
+}
+
+priv fn cost(files: i64, on_page: bool, cols: u16, rows: u16) -> Cost {
+    let s = started(busy(files))
+    let app = tui.TestApp.new<lookout.model.Msg>(cols, rows)
+    if on_page { open_session(mut s, 1) }
+    // The toolkit's own buffers grow to size in the first frames.
+    for _ in 0..4 {
+        frame(mut s, mut app, cols, rows)
+        wheel_turn(mut s, terminal.MOUSE_SCROLL_DOWN)
+    }
+    let a0 = std.perf.heap_allocs()
+    let b0 = std.perf.heap_bytes()
+    wheel_turn(mut s, terminal.MOUSE_SCROLL_DOWN)
+    frame(mut s, mut app, cols, rows)
+    let a1 = std.perf.heap_allocs()
+    let b1 = std.perf.heap_bytes()
+    forget_built(mut s)
+    frame(mut s, mut app, cols, rows)
+    let a2 = std.perf.heap_allocs()
+    let b2 = std.perf.heap_bytes()
+    key(mut s, terminal.KEY_DOWN)
+    frame(mut s, mut app, cols, rows)
+    let a3 = std.perf.heap_allocs()
+    // Made before counting: only taking it in is measured.
+    let next = a_snapshot(busy(files))
+    let a4 = std.perf.heap_allocs()
+    update(mut s, .Looked(move next))
+    let a5 = std.perf.heap_allocs()
+    Cost { wheel: a1 - a0, wheel_bytes: b1 - b0, build: a2 - a1, build_bytes: b2 - b1, arrow: a3 - a2, look: a5 - a4 }
+}
+
+test "a wheel turn on a long page costs a small part of making the page" {
+    for (cols, rows) in [(100u16, 30u16), (160u16, 50u16)] {
+        let c = cost(1000, true, cols, rows)
+        // The guard means nothing unless making the page is the heavy part.
+        assert c.build > 3000
+        assert c.wheel * 8 < c.build
+        assert c.wheel_bytes * 10 < c.build_bytes
+        // Picking a helper makes the page again, but keeps the file list's rows.
+        assert c.arrow * 3 < c.build
+    }
+}
+
+test "scrolling and an unchanged look cost the same with 10 files or 5000" {
+    for on_page in [false, true] {
+        let few = cost(10, on_page, 160, 50)
+        let many = cost(5000, on_page, 160, 50)
+        assert many.wheel < few.wheel + 200
+        // Nothing about the files changed, so they are neither copied nor joined again.
+        assert many.look < 200
+    }
+}

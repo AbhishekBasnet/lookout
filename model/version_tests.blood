@@ -1,0 +1,242 @@
+namespace lookout.model
+
+priv fn v_step(id: str, plain: str, full: str, done: bool) -> Step {
+    Step { call_id: id.clone(), at_ns: 1, say: Phrase { plain: plain.clone(), full: full.clone() }, done }
+}
+
+priv fn v_steps(count: u64, plain: str, full: str, done: bool) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for i in 0..count { out.push(v_step("c$i", plain, full, done)) }
+    out
+}
+
+priv fn v_deed(id: str, failed: bool) -> Deed {
+    Deed { call_id: id.clone(), at_ns: 1, say: Phrase { plain: "x", full: "x" }, reach: Reach { kind: "", layers: [], changes: false, risk: .Ordinary, why: "" }, done: true, failed }
+}
+
+priv fn v_facts() -> LogFacts { LogFacts { setup: Setup { version: "2.2.0" } } }
+
+priv fn v_session(move facts: LogFacts) -> Session {
+    Session { pid: 1, proc_start: "1", id: "a", name: "n", folder: "f", state: .Resting, waiting_for: "", state_age_s: 0, pane: "", has_browser: false, log_found: true, facts, helpers: [], pulse: [], warnings: [] }
+}
+
+priv fn v_helper(move facts: LogFacts) -> Helper {
+    Helper { id: "h", kind: "", job: "", state: .Finished, age_s: 0, facts }
+}
+
+/// The outcome of check number `at` for one session.
+priv fn v_proof(move s: Session, at: u64) -> Proof {
+    let all: Vec<Session> = []
+    all.push(s)
+    check_sessions(all, "2.2.0")[at].proof
+}
+
+priv fn v_of(move f: LogFacts, at: u64) -> Proof { v_proof(v_session(f), at) }
+
+test "standing compares number by number" {
+    assert standing_of(TESTED) is .Tested
+    assert standing_of(TESTED_BEFORE) is .OneBefore
+    assert standing_of("2.1.359") is .Newer
+    assert standing_of("2.1.1000") is .Newer
+    assert standing_of("3.0.0") is .Newer
+    assert standing_of("2.1.356") is .Older
+    assert standing_of("2.1.9") is .Older
+    assert standing_of("1.9.999") is .Older
+    assert newer_version("2.1.10", "2.1.9")
+    assert !newer_version("2.1.9", "2.1.10")
+    assert !newer_version("x", "2.1.10")
+}
+
+test "an odd version is not known" {
+    for odd in ["", "2.1", "2.1.358.1", "2..1", "a.b.c", "2.1.+5", "2.1.-1", "v2.1.358", "2.1.358-beta", "2.1.99999999999999999999999", " 2.1.358"] {
+        assert standing_of(odd) is .NotKnown
+    }
+}
+
+test "checks come in order and see only their version" {
+    let other = v_facts()
+    other.setup.version = "2.1.1"
+    other.read = .Unreadable
+    let all: Vec<Session> = []
+    all.push(v_session(other))
+    let checks = check_sessions(all, "2.2.0")
+    assert checks.len() == 8
+    assert checks[0].what == "Reading the logs"
+    assert checks[1].what == "Who is working and who is waiting"
+    assert checks[7].what == "Cache time"
+    for c in checks { assert c.proof is .NotSeen }
+}
+
+test "reading the logs" {
+    let good = v_facts()
+    good.lines = 20
+    good.bad_lines = 1
+    assert v_of(good, 0) is .Works
+    let bad = v_facts()
+    bad.lines = 20
+    bad.bad_lines = 2
+    assert v_of(bad, 0) is .Broken
+    let gone = v_facts()
+    gone.read = .Unreadable
+    assert v_of(gone, 0) is .Broken
+    assert v_of(v_facts(), 0) is .NotSeen
+    let short = v_facts()
+    short.lines = 5
+    short.bad_lines = 1
+    assert v_of(short, 0) is .NotSeen
+}
+
+test "who is working" {
+    assert v_proof(v_session(v_facts()), 1) is .Works
+    let s = v_session(v_facts())
+    s.state = .Unknown
+    assert v_proof(s, 1) is .Broken
+}
+
+test "tokens" {
+    let good = v_facts()
+    good.spend.input = 5
+    assert v_of(good, 2) is .Works
+    let bad = v_facts()
+    bad.steps = v_steps(5, "Searching the files", "Searching the files", true)
+    assert v_of(bad, 2) is .Broken
+    let few = v_facts()
+    few.steps = v_steps(4, "Searching the files", "Searching the files", true)
+    assert v_of(few, 2) is .NotSeen
+}
+
+test "one working session outweighs a broken one" {
+    let good = v_facts()
+    good.spend.input = 5
+    let bad = v_facts()
+    bad.steps = v_steps(5, "Searching the files", "Searching the files", true)
+    let all: Vec<Session> = []
+    all.push(v_session(bad))
+    all.push(v_session(good))
+    assert check_sessions(all, "2.2.0")[2].proof is .Works
+}
+
+test "what Claude is doing" {
+    let good = v_facts()
+    good.steps = v_steps(1, "Searching the files", "Searching the files", true)
+    assert v_of(good, 3) is .Works
+    let running = v_facts()
+    running.steps = v_steps(9, "Asking a helper", "Asking a helper", false)
+    assert v_of(running, 3) is .Works
+    let unanswered = v_facts()
+    unanswered.steps = v_steps(10, "Searching the files", "Searching the files", false)
+    assert v_of(unanswered, 3) is .Broken
+    let lost = v_facts()
+    lost.ending = .ToolResult
+    assert v_of(lost, 3) is .Broken
+    let chat = v_facts()
+    chat.ending = .Text
+    assert v_of(chat, 3) is .NotSeen
+}
+
+test "risky commands" {
+    let good = v_facts()
+    good.deeds = [v_deed("a", false)]
+    assert v_of(good, 4) is .Works
+    let lost = v_facts()
+    lost.steps = v_steps(3, "Reading a.txt", "Reading /a.txt", true)
+    assert v_of(lost, 4) is .Broken
+    let chat = v_facts()
+    chat.steps = v_steps(9, "Asking a helper", "Asking a helper", true)
+    assert v_of(chat, 4) is .NotSeen
+    let renamed = v_facts()
+    renamed.deeds = [v_deed("a", false)]
+    renamed.steps = v_steps(3, "Running a command", "Running a command", true)
+    assert v_of(renamed, 4) is .Broken
+}
+
+test "files and folders" {
+    let good = v_facts()
+    good.visits = [Visit { path: "/a", touch: .Looked, is_folder: false, times: 1, at_ns: 1 }]
+    assert v_of(good, 5) is .Works
+    let lost = v_facts()
+    lost.steps = v_steps(3, "Changing a.txt", "Changing /a.txt", true)
+    assert v_of(lost, 5) is .Broken
+    let renamed = v_facts()
+    renamed.visits = good_visit()
+    renamed.steps = v_steps(3, "Reading a file", "Reading a file", true)
+    assert v_of(renamed, 5) is .Broken
+}
+
+priv fn good_visit() -> Vec<Visit> { [Visit { path: "/a", touch: .Looked, is_folder: false, times: 1, at_ns: 1 }] }
+
+test "tools that name no file, and failed reads, say nothing about files" {
+    for said in ["Searching the files", "Reading a web page", "Reading instructions for this kind of job", "Changing its schedule", "Running a command: list"] {
+        let f = v_facts()
+        f.steps = v_steps(9, said, "$said x", true)
+        assert v_of(f, 5) is .NotSeen
+    }
+    let failed = v_facts()
+    failed.steps = v_steps(3, "Reading a.txt", "Reading /a.txt", true)
+    failed.deeds = [v_deed("c0", true), v_deed("c1", true), v_deed("c2", true)]
+    assert v_of(failed, 5) is .NotSeen
+}
+
+test "helpers" {
+    assert v_of(v_facts(), 6) is .NotSeen
+    let s = v_session(v_facts())
+    s.helpers = [v_helper(LogFacts { lines: 3, last_ns: 9 })]
+    assert v_proof(s, 6) is .Works
+    let t = v_session(v_facts())
+    t.helpers = [v_helper(LogFacts { lines: 20, bad_lines: 20 })]
+    assert v_proof(t, 6) is .Broken
+    let u = v_session(v_facts())
+    u.helpers = [v_helper(LogFacts {})]
+    assert v_proof(u, 6) is .NotSeen
+    let young = v_session(v_facts())
+    young.helpers = [v_helper(LogFacts { lines: 19 })]
+    assert v_proof(young, 6) is .NotSeen
+}
+
+test "cache time" {
+    let good = v_facts()
+    good.saved = .Shortened
+    assert v_of(good, 7) is .Works
+    let bad = v_facts()
+    bad.lines = 20
+    bad.spend.input = 1
+    assert v_of(bad, 7) is .Broken
+    assert v_of(v_facts(), 7) is .NotSeen
+}
+
+priv const V_LOG: str = "# Changelog\n\n## 2.2.1\n\n- Changed the transcript of the future\n\n## 2.2.0\n\n- Added a **new** `.jsonl` field\n- Fixed a colour in the session list\n- Fixed TMUX panes\n\n## 2.1.360\n\n- Changed how a subagent is saved\n\n## 2.1.358\n\n- Changed the transcript\n\n## 2.1.357\n\n- Fixed prompt caching\n- Other\n\n## 2.1.300\n\n- Changed tmux\n"
+
+test "notes newer than tested, newest first, only what we read" {
+    let n = notes_that_matter(V_LOG, "2.2.0")
+    assert n.found
+    assert n.total == 4
+    assert n.lines.len() == 3
+    assert n.lines[0] == "Added a new .jsonl field"
+    assert n.lines[1] == "Fixed TMUX panes"
+    assert n.lines[2] == "Changed how a subagent is saved"
+}
+
+test "an older version gets its own notes, a missing one none" {
+    let old = notes_that_matter(V_LOG, "2.1.357")
+    assert old.found && old.total == 2
+    assert old.lines.len() == 1 && old.lines[0] == "Fixed prompt caching"
+    assert notes_that_matter(V_LOG, "2.1.355") == Notes {}
+    assert notes_that_matter(V_LOG, "2.1.359") == Notes {}
+    assert notes_that_matter(V_LOG, "2.9.0") == Notes {}
+    assert notes_that_matter("", "2.2.0") == Notes {}
+    assert notes_that_matter(V_LOG, "junk") == Notes {}
+}
+
+test "notes are limited in number and length" {
+    let text = "## 2.2.0\r\n"
+    let long = "é"
+    for _ in 0..200 { long.push("é") }
+    for _ in 0..8 { text.push("- transcript $long\r\n") }
+    let n = notes_that_matter(text, "2.2.0")
+    assert n.total == 8
+    assert n.lines.len() == 6
+    let chars = 0u64
+    for _ in n.lines[0].chars() { chars += 1 }
+    assert chars == 160
+    assert n.lines[0].ends_with("é…")
+}

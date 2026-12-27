@@ -1,0 +1,120 @@
+namespace lookout.model
+
+priv const SECRET: str = "s3cret-token https://bank.example/?q=private"
+
+/// Every field a tool might read, each carrying the secret, except the description.
+priv fn loaded() -> ToolInput {
+    ToolInput { file_path: "/home/x/notes.txt", pattern: SECRET.clone(), query: SECRET.clone(), url: SECRET.clone(), command: SECRET.clone() }
+}
+
+priv fn plain(tool: str) -> str { phrase_for(tool, loaded()).plain.clone() }
+
+priv fn browser(tool: str) -> str { plain("$BROWSER_PREFIX$tool") }
+
+test "file tools name the file and keep the path for details" {
+    assert plain("Read") == "Reading notes.txt"
+    assert phrase_for("Read", loaded()).full == "Reading /home/x/notes.txt"
+    assert plain("Edit") == "Changing notes.txt"
+    assert plain("Write") == "Changing notes.txt"
+    assert plain("NotebookEdit") == "Changing notes.txt"
+    assert phrase_for("Read", ToolInput {}).full == "Reading a file"
+    assert phrase_for("Edit", ToolInput {}).full == "Changing a file"
+}
+
+test "a file name is the last part of a path" {
+    assert file_name("/a/b/c.ts") == "c.ts"
+    assert file_name("/a/b/") == "b"
+    assert file_name("") == "a file"
+    assert file_name("/") == "a file"
+    assert file_name("/tmp/my notes (2) é.md") == "my notes (2) é.md"
+}
+
+test "searching tools keep the search text out of the plain sentence" {
+    assert plain("Grep") == "Searching the files"
+    assert plain("Glob") == "Searching the files"
+    assert plain("WebSearch") == "Searching the web"
+    assert plain("WebFetch") == "Reading a web page"
+    assert std.text.contains(phrase_for("WebFetch", loaded()).full, SECRET)
+}
+
+test "a command is only ever shown by its description" {
+    assert plain("Bash") == "Running a command"
+    let p = phrase_for("Bash", ToolInput { command: SECRET.clone(), description: "List files" })
+    assert p.plain == "Running a command: List files"
+    assert p.full == SECRET
+}
+
+test "test commands are recognised and the command stays hidden" {
+    let p = phrase_for("Bash", ToolInput { command: "cd app && cargo test" })
+    assert p.plain == "Checking the tests"
+    assert std.text.contains(p.full, "cargo test")
+}
+
+test "helper tools" {
+    let p = phrase_for("Agent", ToolInput { description: "find the bug" })
+    assert p.plain == "Asking a helper"
+    assert p.full == "Asking a helper: find the bug"
+    assert plain("Task") == "Asking a helper"
+    assert plain("SendMessage") == "Sending a message to a helper"
+}
+
+test "planning and housekeeping tools" {
+    for tool in ["TodoWrite", "TaskCreate", "TaskUpdate", "TaskList"] { assert plain(tool) == "Updating its to-do list" }
+    assert plain("AskUserQuestion") == "Asking you a question"
+    assert plain("ExitPlanMode") == "Showing you its plan"
+    assert plain("ToolSearch") == "Looking for the right tool"
+    assert plain("Skill") == "Reading instructions for this kind of job"
+}
+
+test "each browser tool" {
+    assert browser("navigate") == "Opening a web page"
+    assert browser("browser_batch") == "Doing several steps in the browser"
+    assert browser("tabs_create_mcp") == "Opening a new browser tab"
+    assert browser("tabs_close_mcp") == "Closing a browser tab"
+    assert browser("tabs_context_mcp") == "Checking which browser tabs are open"
+    assert browser("form_input") == "Filling in a form"
+    assert browser("get_page_text") == "Reading a web page"
+    assert browser("read_page") == "Reading a web page"
+    assert browser("find") == "Looking for something on a page"
+    assert browser("computer") == "Using a web page"
+    assert browser("javascript_tool") == "Running a script on a web page"
+    assert browser("gif_creator") == "Using the browser"
+    assert phrase_for("${BROWSER_PREFIX}computer", ToolInput { action: "screenshot" }).plain == "Taking a picture of the page"
+}
+
+test "connectors are named from their server and action and unknown tools are only named" {
+    assert plain("mcp__acme_mail__search_threads") == "Using acme mail: search threads"
+    assert plain("mcp__odd") == "Using a tool called mcp__odd"
+    assert plain("Workflow") == "Using a tool called Workflow"
+}
+
+test "no plain sentence ever carries a command an address or a search" {
+    let tools = ["Read", "Edit", "Write", "NotebookEdit", "Grep", "Glob", "Bash", "WebSearch", "WebFetch", "Agent", "Task", "SendMessage", "Skill", "ToolSearch", "Unknown", "mcp__a__b",
+        "${BROWSER_PREFIX}navigate", "${BROWSER_PREFIX}find", "${BROWSER_PREFIX}computer", "${BROWSER_PREFIX}javascript_tool", "${BROWSER_PREFIX}browser_batch", "${BROWSER_PREFIX}other"]
+    for tool in tools {
+        let said = plain(tool)
+        assert !std.text.contains(said, "s3cret")
+        assert !std.text.contains(said, "bank.example")
+    }
+}
+
+test "tools for reporting waiting and scheduling are said in words" {
+    assert plain("SubagentHandback") == "Reporting back"
+    assert plain("TaskStop") == "Stopping a background task"
+    assert plain("Monitor") == "Waiting for something to happen"
+    assert plain("CronCreate") == "Changing its schedule"
+    assert plain("CronDelete") == "Changing its schedule"
+    assert plain("ListAgents") == "Checking on its helpers"
+    assert plain("Artifact") == "Publishing a page"
+}
+
+test "a refused call says who refused it and not that it ran" {
+    assert refused_words("Running a command: Tidy up", .NotRefused) == "Running a command: Tidy up"
+    assert refused_words("Running a command: Tidy up", .ByPerson) == "You didn't let it run a command: Tidy up"
+    assert refused_words("Changing note.txt", .ByRules) == "Was not allowed to change note.txt"
+}
+
+test "an intent changes only the first word" {
+    assert as_intent("Reading Reading list.txt") == "read Reading list.txt"
+    assert as_intent("rm -r old") == "rm -r old"
+}

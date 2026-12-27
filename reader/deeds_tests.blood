@@ -1,0 +1,100 @@
+namespace lookout.reader
+
+priv fn deed(id: str, risk: lookout.model.Risk) -> lookout.model.Deed {
+    let reach = lookout.model.Reach { kind: "Shell commands", layers: [lookout.model.Layer.Programs], changes: false, risk, why: "" }
+    lookout.model.Deed { call_id: id.clone(), at_ns: 1, say: lookout.model.Phrase { plain: "x", full: "x" }, reach }
+}
+
+priv fn ids(deeds: Vec<lookout.model.Deed>) -> str {
+    let out = ""
+    for d in deeds { out.push("${d.call_id} ") }
+    out
+}
+
+test "only calls that reached something are kept, and only the newest twelve" {
+    let f = lookout.model.LogFacts {}
+    for i in 0..20 { keep_deed(deed("t$i", .Ordinary), mut f) }
+    assert ids(f.deeds) == "t8 t9 t10 t11 t12 t13 t14 t15 t16 t17 t18 t19 "
+    assert f.risky.len() == 0
+}
+
+test "careful calls never push out a dangerous one" {
+    let f = lookout.model.LogFacts {}
+    keep_deed(deed("bad", .Dangerous), mut f)
+    for i in 0..30 { keep_deed(deed("c$i", .Careful), mut f) }
+    assert f.risky.len() == 12
+    assert f.risky[0].call_id == "bad"
+    assert f.risky[11].call_id == "c29"
+    for i in 0..12 { keep_deed(deed("d$i", .Dangerous), mut f) }
+    assert ids(f.risky) == "d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 "
+}
+
+test "results settle the calls kept, and a refusal is not also a failure" {
+    let f = lookout.model.LogFacts {}
+    let acts = no_acts()
+    for id in ["ok", "broke", "no", "left"] { keep_deed(deed(id, .Careful), mut f) }
+    finish_deed("ok", mut f, mut acts)
+    finish_deed("broke", mut f, mut acts)
+    finish_deed("no", mut f, mut acts)
+    fail_deeds(["broke"], .NotRefused, mut f, mut acts)
+    fail_deeds(["no"], .ByPerson, mut f, mut acts)
+    assert f.deeds[0].done && !f.deeds[0].failed
+    assert f.risky[1].failed && f.deeds[1].failed
+    assert !f.deeds[2].failed && f.deeds[2].refusal is .ByPerson && f.risky[2].refusal is .ByPerson
+    assert !f.deeds[3].done
+    stop_deeds(mut f, mut acts)
+    assert f.deeds[3].done && f.deeds[3].failed && f.risky[3].done
+    assert !f.deeds[0].failed
+}
+
+priv fn hidden(text: str) -> str { safe_text(text, 400) }
+
+test "names beside a secret, flags, logins and headers are hidden" {
+    assert hidden("PGPASSWORD=hunter2 psql") == "PGPASSWORD=(hidden) psql"
+    assert hidden("export API_KEY='a b c' && run") == "export API_KEY='(hidden)' && run"
+    assert hidden("x --password hunter2 --token=abc -v") == "x --password (hidden) --token=(hidden) -v"
+    assert hidden("curl -H \"Authorization: Bearer abc.def\" u") == "curl -H \"Authorization: (hidden)\" u"
+    assert hidden("curl -H Authorization: Bearer abc u") == "curl -H Authorization: Bearer (hidden) u"
+    assert hidden("curl -u bob:hunter2 u") == "curl -u bob:(hidden) u"
+    assert hidden("git clone https://bob:pw@host/x.git") == "git clone https://(hidden)@host/x.git"
+    assert hidden("curl 'http://h/p?a=1&token=abc&key=def'") == "curl 'http://h/p?a=1&token=(hidden)&key=(hidden)'"
+    assert hidden("sshpass -p hunter2 ssh h") == "sshpass -p (hidden) ssh h"
+    assert hidden("mysql -u root -phunter2 db") == "mysql -u root -p(hidden) db"
+    assert hidden("{\"password\": \"hunter2\"}") == "{\"password\": \"(hidden)\"}"
+    assert hidden("password = 'hunter2'") == "password = '(hidden)'"
+    assert hidden("echo sk-abcdefghijklmnop") == "echo (hidden key)"
+}
+
+test "ordinary commands are left alone" {
+    for text in ["git push -u origin main", "TOKEN=$$GITHUB_TOKEN ./run", "max_tokens=100 key=len", "ssh git@github.com", "docker run img:1@sha256:ab", "mkdir -p src/token"] {
+        assert hidden(text) == text
+    }
+}
+
+test "long text is cut between characters" {
+    let long = ""
+    for _ in 0..300 { long.push("é ") }
+    let out = safe_text(long, 400)
+    assert out.len() <= 403
+    assert out.ends_with("…")
+    assert safe_path("/a/sk-abcdefghijklmnop/0123456789012345678901234567890123456789abc") == "/a/(hidden)/0123456789012345678901234567890123456789abc"
+}
+
+test "no password reaches a step, a deed or the risky list, from any log" {
+    let pad = "word "
+    for _ in 0..7 { pad = "$pad$pad" }
+    let input = "{\"command\":\"PGPASSWORD=hunter2 sudo rm -rf /var/lib/x --token hunter3 $pad\",\"description\":\"log in with password=hunter4\"}"
+    let line = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"Bash\",\"input\":$input}]},\"cwd\":\"/w\"}\n"
+    for who in [MAIN_SESSION, "a helper"] {
+        let f = lookout.model.LogFacts {}
+        let seen = no_ids()
+        let _ = read_lines(std.bytes.of_str(line), who, mut f, mut seen)
+        assert f.steps.len() == 1 && f.deeds.len() == 1 && f.risky.len() == 1
+        for say in [f.steps[0].say.clone(), f.deeds[0].say.clone(), f.risky[0].say.clone()] {
+            assert say.full.contains("PGPASSWORD=(hidden)")
+            assert say.plain.contains("password=(hidden)")
+            assert !say.full.contains("hunter") && !say.plain.contains("hunter")
+            assert say.full.len() <= 403 && say.plain.len() <= 403
+        }
+    }
+}

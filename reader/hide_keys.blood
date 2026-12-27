@@ -1,0 +1,206 @@
+/// PURPOSE  Hide what looks like a password or key in the commands and paths that are kept.
+/// WHY      Commands carry secrets far more often than talk does: NAME=value, --password x,
+///          request headers, names in addresses. It builds on the rules in talk.blood.
+/// RULES    It can only know a secret by its shape or by the name beside it, so it is a help
+///          and not a promise. Long text is cleaned and then cut.
+/// EFFECTS  none
+namespace lookout.reader
+
+priv const HIDDEN: str = "(hidden)"
+// Far more than can be kept, and a bound on the work for a whole script.
+priv const MOST_READ: u64 = 4000
+
+/// What the words already read say about the next one.
+@derive(Copy)
+priv struct Hiding {
+    // Inside a quoted secret, until this quote comes round; 0 is not.
+    quote: u8 = 0,
+    next: bool = false,
+    login: bool = false,
+    named: bool = false,
+    sshpass: bool = false,
+    mysql: bool = false,
+}
+
+/// One line without secrets, at most about `longest` bytes long.
+priv fn safe_text(text: str, longest: u64) -> str {
+    let cut = text.len() > MOST_READ
+    let part: str = if cut { text[0..text.floor_char_boundary(MOST_READ)].clone() } else { text.clone() }
+    let out = ""
+    let state = Hiding {}
+    for word in part.split_whitespace() {
+        // What closes a quoted secret goes right after its "(hidden)".
+        let closing = state.quote != 0
+        let shown = safe_word(word, mut state)
+        if shown.is_empty() { continue }
+        if !out.is_empty() && !closing { out.push(" ") }
+        out.push(shown)
+        if out.len() > longest { break }
+    }
+    if out.len() > longest { return "${out[0..out.floor_char_boundary(longest)]}…" }
+    if cut { "$out…" } else { out }
+}
+
+priv fn safe_word(word: str, mut s: Hiding) -> str {
+    if s.quote != 0 {
+        let end = find_byte_in(word, s.quote)
+        if end == word.len() { return "" }
+        s.quote = 0
+        return word[end..word.len()].clone()
+    }
+    let bare = std.text.ascii_lower_str(word).replace("\"", "").replace("'", "")
+    if s.next {
+        // "Bearer x": the scheme is no secret, what follows it is.
+        if (bare == "bearer" || bare == "basic" || bare == "token") && !opens_quote(word) { return word.clone() }
+        s.next = false
+        return hide_value(word, mut s)
+    }
+    if s.login {
+        s.login = false
+        return without_password(word)
+    }
+    let after_name = s.named
+    s.named = false
+    if after_name && (word == "=" || word == ":") { s.next = true; return word.clone() }
+    if bare == "sshpass" { s.sshpass = true }
+    if bare == "mysql" || bare == "mysqldump" || bare == "mariadb" { s.mysql = true }
+    if s.mysql && word.starts_with("-p") && word.len() > 2 { return "-p$HIDDEN" }
+    if is_secret_flag(bare) || bare == "bearer" || (s.sshpass && word == "-p") { s.next = true; return word.clone() }
+    if word == "-u" || word == "--user" { s.login = true; return word.clone() }
+    if is_secret_header(bare) { return hide_header(word, mut s) }
+    if bare.ends_with(":") && is_secret_name(bare.trim_matches(":{,(")) { s.next = true; return word.clone() }
+    if is_secret_name(bare.trim_matches("{,(")) { s.named = true }
+    without_key(without_login(hide_pairs(word, mut s)))
+}
+
+priv fn is_secret_flag(word: str) -> bool {
+    word.starts_with("--") && !word.contains("=") && is_secret_name(word.trim_matches("-"))
+}
+
+priv fn is_secret_header(word: str) -> bool {
+    for h in ["authorization:", "cookie:", "x-api-key:", "x-auth-token:", "private-token:", "api-key:"] {
+        if word.contains(h) { return true }
+    }
+    false
+}
+
+priv fn is_secret_name(name: str) -> bool {
+    let n = std.text.ascii_lower_str(name)
+    // "max_tokens" and the like count things.
+    if n.contains("tokens") { return false }
+    for part in ["password", "passwd", "secret", "token", "apikey", "api_key", "api-key", "access_key", "access-key", "private_key", "credential"] {
+        if n.contains(part) { return true }
+    }
+    n == "pass" || n == "auth" || n.ends_with("_key") || n.ends_with("_pwd") || n.ends_with("_pass") || n.ends_with("_auth")
+}
+
+/// A quoted header is hidden up to its closing quote; a bare one takes the next word.
+priv fn hide_header(word: str, mut s: Hiding) -> str {
+    let colon = find_byte_in(word, 58u8)
+    let name: str = word[0..std.num.min(colon + 1, word.len())].clone()
+    let rest: str = word[name.len()..word.len()].clone()
+    if opens_quote(word) {
+        let quote = std.text.byte(word, 0)
+        let end = find_byte_in(rest, quote)
+        if end < rest.len() { return "$name $HIDDEN${rest[end..rest.len()]}" }
+        s.quote = quote
+    } else if rest.trim_matches("\"'").is_empty() {
+        s.next = true
+        return word.clone()
+    }
+    "$name $HIDDEN"
+}
+
+priv fn opens_quote(word: str) -> bool { word.starts_with("\"") || word.starts_with("'") }
+
+priv fn find_byte_in(word: str, b: u8) -> u64 {
+    for i in 0..word.len() { if std.text.byte(word, i) == b { return i } }
+    word.len()
+}
+
+/// Hides a value, keeping its quotes. A reference such as $NAME holds no secret.
+priv fn hide_value(value: str, mut s: Hiding) -> str {
+    if !opens_quote(value) {
+        if value.starts_with("$") { return value.clone() }
+        // A quote at the end belongs to whatever holds the value.
+        let end = value.len()
+        while end > 0 && (std.text.byte(value, end - 1) == 34u8 || std.text.byte(value, end - 1) == 39u8) { end -= 1 }
+        return "$HIDDEN${value[end..value.len()]}"
+    }
+    let quote: str = value[0..1].clone()
+    let rest: str = value[1..value.len()].clone()
+    if rest.starts_with("$") { return value.clone() }
+    let q = std.text.byte(value, 0)
+    let end = find_byte_in(rest, q)
+    if end < rest.len() { return "$quote$HIDDEN${rest[end..rest.len()]}" }
+    s.quote = q
+    "$quote$HIDDEN"
+}
+
+/// NAME=secret, --password=x and ?token=x, each part of an address's query by itself.
+priv fn hide_pairs(word: str, mut s: Hiding) -> str {
+    if !word.contains("=") { return word.clone() }
+    let out = ""
+    let from = 0u64
+    let query = false
+    for i in 0..word.len() + 1 {
+        // & ? ;
+        let ends = i == word.len() || std.text.byte(word, i) == 38u8 || std.text.byte(word, i) == 63u8 || std.text.byte(word, i) == 59u8
+        if !ends { continue }
+        let part: str = word[from..i].clone()
+        let eq = find_byte_in(part, 61u8)
+        let name: str = part[0..eq].clone()
+        let bare = name.trim_matches("-\"'{(,$")
+        if eq + 1 < part.len() && (is_secret_name(bare) || (query && bare == "key")) {
+            out.push("$name=")
+            out.push(hide_value(part[eq + 1..part.len()].clone(), mut s))
+        } else {
+            out.push(part)
+        }
+        if i < word.len() { out.push(word[i..i + 1].clone()) }
+        // Only an & or ? starts a part of a query.
+        query = i < word.len() && std.text.byte(word, i) != 59u8
+        from = i + 1
+    }
+    out
+}
+
+/// The part after ":" in "-u name:password".
+priv fn without_password(word: str) -> str {
+    let colon = find_byte_in(word, 58u8)
+    if colon + 1 >= word.len() || word.contains("://") { return without_key(without_login(word)) }
+    let quote: str = if opens_quote(word) && word.ends_with(word[0..1].clone()) { word[0..1].clone() } else { "" }
+    "${word[0..colon + 1]}$HIDDEN$quote"
+}
+
+/// "https://name:password@host" -> "https://(hidden)@host".
+priv fn without_login(word: str) -> str {
+    if !word.contains("@") { return word.clone() }
+    let scheme = std.text.find(word, "://") ?? word.len()
+    let from = if scheme < word.len() { scheme + 3 } else { 0 }
+    let to = from
+    // Up to the path, query or fragment.
+    while to < word.len() && std.text.byte(word, to) != 47u8 && std.text.byte(word, to) != 63u8 && std.text.byte(word, to) != 35u8 { to += 1 }
+    let at = to
+    while at > from && std.text.byte(word, at - 1) != 64u8 { at -= 1 }
+    if at == from { return word.clone() }
+    let login: str = word[from..at - 1].clone()
+    // "git@host" names no secret, and "image:tag@sha256:…" no login.
+    let has_password = login.contains(":") && !word[at..word.len()].clone().starts_with("sha256:")
+    if !has_password { return word.clone() }
+    "${word[0..from]}$HIDDEN@${without_login(word[at..word.len()].clone())}"
+}
+
+/// Paths keep their long names (content marks are common in them); only plain keys go.
+priv fn safe_path(path: str) -> str {
+    let out = ""
+    let first = true
+    for part in path.split("/") {
+        if !first { out.push("/") }
+        first = false
+        if has_key_start(part) { out.push(HIDDEN) } else { out.push(part) }
+    }
+    let shown = without_login(out)
+    if shown.len() <= LONGEST_PATH { return shown }
+    "${shown[0..shown.floor_char_boundary(LONGEST_PATH)]}…"
+}

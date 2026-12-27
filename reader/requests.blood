@@ -1,0 +1,128 @@
+/// PURPOSE  Read what a main log says about its requests: when each was sent and how long the
+///          service keeps it, how much Claude has in view, what a session waits for and
+///          what it runs with.
+/// WHY      Claude Code writes these lines for itself, so they change more easily than the
+///          conversation lines in log.blood.
+/// RULES    A request counts only once a real reply to it is seen: about 1 in 70 got none.
+/// EFFECTS  none
+namespace lookout.reader
+
+// A reply was seen to follow its own request or, rarely, the one after it.
+priv const KEEP_REQUESTS: u64 = 4
+// Error lines ("too large", "usage limit") look like replies but carry this model name.
+priv const NOT_A_REPLY: str = "<synthetic>"
+// Year 2255. Later times would overflow, and mean nothing.
+priv const LAST_SECOND: u64 = 9000000000
+
+priv fn read_request(c: std.json.Cursor, mut f: lookout.model.LogFacts) fails { std.json.Bad } {
+    // Claude is active again, so it no longer waits for its helpers.
+    f.awaited_helpers = 0
+    f.requests.push(lookout.model.Request { id: text_field(c, "id")?, at_ns: time_of(text_field(c, "timestamp")?), keep: keep_asked(c)? })
+    if f.requests.len() > KEEP_REQUESTS { let _ = f.requests.remove(0) ?? return }
+}
+
+/// Each marked part of a request names its time, "1h" or nothing for five minutes. Every
+/// request seen used one time throughout, so the last part speaks for all.
+priv fn keep_asked(c: std.json.Cursor) -> lookout.model.Keep fails { std.json.Bad } {
+    let keep: lookout.model.Keep = .NotKnown
+    if c.opt_field("cacheControl")? is .Some(list) {
+        let parts = list
+        if parts.kind()? is .Array {
+            while parts.next_elem()? is .Some(part) {
+                if part.opt_field("value")? is .Some(value) {
+                    let time = text_field(value, "ttl")?
+                    keep = if time == "1h" { .OneHour } else if time.is_empty() || time == "5m" { .FiveMinutes } else { .NotKnown }
+                }
+            }
+        }
+    }
+    keep
+}
+
+/// One line of a reply. Claude writes several per message; the first one dates it.
+priv fn read_reply(c: std.json.Cursor, msg: std.json.Cursor, at_ns: i64, mut f: lookout.model.LogFacts) fails { std.json.Bad } {
+    if text_field(msg, "model")? == NOT_A_REPLY { read_limit(c, mut f)?; return }
+    let id = text_field(msg, "id")?
+    if id.is_empty() || id != f.last_message {
+        f.awaited_helpers = 0
+        f.limit_ends_ns = 0
+        f.setup = lookout.model.Setup { model: text_field(msg, "model")?, effort: text_field(c, "effort")?, branch: text_field(c, "gitBranch")?, version: text_field(c, "version")? }
+        if msg.opt_field("usage")? is .Some(usage) { note_answer(text_field(c, "requestRef")?, usage, at_ns, mut f)? }
+    }
+    read_said(msg, at_ns, mut f)?
+}
+
+priv fn note_answer(request: str, usage: std.json.Cursor, at_ns: i64, mut f: lookout.model.LogFacts) fails { std.json.Bad } {
+    let reused = usage.u64_or("cache_read_input_tokens", 0)?.saturating_add(usage.u64_or("cache_creation_input_tokens", 0)?)
+    f.context = usage.u64_or("input_tokens", 0)?.saturating_add(reused)
+    let sent_ns = at_ns
+    let keep = keep_used(usage, f.saved)?
+    for r in f.requests {
+        if r.id == request && !request.is_empty() && r.at_ns > 0 {
+            sent_ns = r.at_ns
+            if !(r.keep is .NotKnown) { keep = r.keep }
+        }
+    }
+    // Without a time there is nothing to count from.
+    f.saved = .Since { at_ns: sent_ns, keep: if sent_ns > 0 { keep } else { .NotKnown } }
+}
+
+/// For a log without request lines: the reply's own count says which kind was stored. Then
+/// the countdown starts at the reply, typically a few seconds late. A reply that stored
+/// nothing new doesn't say, so what the one before it said still holds.
+priv fn keep_used(usage: std.json.Cursor, before: lookout.model.Saved) -> lookout.model.Keep fails { std.json.Bad } {
+    if usage.opt_field("cache_creation")? is .Some(stored) {
+        if stored.u64_or("ephemeral_1h_input_tokens", 0)? > 0 { return .OneHour }
+        if stored.u64_or("ephemeral_5m_input_tokens", 0)? > 0 { return .FiveMinutes }
+    }
+    match before {
+        .Nothing | .Shortened => .NotKnown,
+        .Since { keep, .. } => keep,
+    }
+}
+
+priv fn read_limit(c: std.json.Cursor, mut f: lookout.model.LogFacts) fails { std.json.Bad } {
+    if c.opt_field("quotaLimits")? is .Some(limits) {
+        if text_field(limits, "status")? == "rejected" {
+            let ends = limits.u64_or("resetsAt", 0)?
+            if ends < LAST_SECOND { f.limit_ends_ns = ends.to_i64() * 1000000000 }
+        }
+    }
+}
+
+priv fn read_notice(c: std.json.Cursor, mut f: lookout.model.LogFacts) fails { std.json.Bad } {
+    let kind = text_field(c, "subtype")?
+    if kind == "turn_duration" { f.awaited_helpers = c.u64_or("pendingBackgroundAgentCount", 0)? }
+    if kind == "compact_boundary" {
+        // What was stored no longer matches the conversation: the first request after this
+        // stored it anew every time (50 of 50) and the next one found that (49 of 49 in time).
+        f.saved = .Shortened
+        f.context = 0
+        if c.opt_field("compactMetadata")? is .Some(m) { f.context = m.u64_or("postTokens", 0)? }
+    }
+}
+
+/// Marks the calls answered by this line if they were turned down before running.
+/// "user-rejected" alone is also written when the person presses Esc while something runs,
+/// so only the separate "by person" mark is taken as a no. Other kinds keep the usual words.
+priv fn note_refusal(c: std.json.Cursor, msg: std.json.Cursor, mut f: lookout.model.LogFacts, mut acts: Acts) fails { std.json.Bad } {
+    let failed = failed_calls(msg)?
+    if failed.len() == 0 { return }
+    let kind = text_field(c, "toolDenialKind")?
+    let by_rules = kind == "permission-rule" || kind == "automode-blocked" || kind == "automode-unavailable"
+    let by_person = kind == "user-rejected" && c.bool_or("toolDenialByPerson", false)?
+    let refusal: lookout.model.Refusal = if by_person { .ByPerson } else if by_rules { .ByRules } else { .NotRefused }
+    for i in 0..f.steps.len() { if failed.contains(f.steps[i].call_id) { f.steps[i].refusal = refusal } }
+    fail_deeds(failed, refusal, mut f, mut acts)
+}
+
+priv fn failed_calls(msg: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    if msg.opt_field("content")? is .Some(content) {
+        let blocks = content
+        while blocks.next_elem()? is .Some(b) {
+            if b.bool_or("is_error", false)? { out.push(text_field(b, "tool_use_id")?) }
+        }
+    }
+    out
+}

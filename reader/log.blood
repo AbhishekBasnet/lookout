@@ -1,0 +1,186 @@
+/// PURPOSE  Fold one Claude log (a .jsonl transcript) into LogFacts, reading only new bytes.
+/// WHY      Logs only ever grow. Remembering how far we read means a 70 MB log costs one
+///          full read, then almost nothing, and token totals stay exact.
+/// RULES    Every field is optional. A line we can't read is counted, never fatal.
+///          A half-written last line is left for the next look.
+/// EFFECTS  std.sys.Fs (read only) in `catch_up`; everything else is pure
+/// IF CLAUDE CHANGES ITS LOG FORMAT  fix `read_line` and add the new shape to log_tests.blood.
+namespace lookout.reader
+
+// Small, so that many logs read side by side don't take much memory.
+priv const CHUNK: u64 = 1048576
+priv const MAX_LINE: u64 = 67108864
+/// Whose log it is, as shown for browser calls. Only this one's log is read for the
+/// conversation and the saved copy: neither is shown for helpers.
+priv const MAIN_SESSION: str = "The main session"
+priv const KEEP_STEPS: u64 = 40
+priv const RECENT_NS: i64 = 600000000000
+
+/// Reads what was added to `path` since the last call. `who` labels browser calls.
+priv fn catch_up(path: str, who: str, mut f: lookout.model.LogFacts, mut seen: Counted) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    if size < f.offset {
+        f = lookout.model.LogFacts {}
+        seen = no_ids()
+    }
+    let want = CHUNK
+    while f.offset < size {
+        let n = std.num.min(want, size - f.offset)
+        let buf = std.bytes.Bytes.with_capacity(n)
+        let got = 0u64
+        while got < n {
+            let r = std.sys.Fs.read_at(fd, f.offset + got, n - got, mut buf)?
+            if r == 0 { break }
+            got += r
+        }
+        let used = read_lines(buf.view_of(), who, mut f, mut seen)
+        f.offset += used
+        if used == 0 {
+            if got < want { break }
+            if want >= MAX_LINE {
+                // Too long to hold. Step over it, or nothing after it would ever be read.
+                f.offset += got
+                f.bad_lines += 1
+            } else {
+                want = want * 4
+            }
+        }
+    }
+}
+
+/// Handles every complete line and returns how many bytes that was.
+priv fn read_lines(buf: [u8], who: str, mut f: lookout.model.LogFacts, mut seen: Counted) -> u64 {
+    let at = 0u64
+    let calls = seen.acts.calls.len()
+    while at < buf.len() {
+        let end = std.bytes.find_byte(buf, at, buf.len(), 10u8)
+        if end >= buf.len() { break }
+        if end > at {
+            f.lines += 1
+            try { read_line(buf[at..end], who, mut f, mut seen)? } catch { std.json.Bad { .. } => { f.bad_lines += 1 } }
+        }
+        at = end + 1
+    }
+    publish_visits(mut f, mut seen.acts)
+    // A new call may be one that another log copied, so once.blood must look again.
+    if seen.acts.calls.len() != calls { seen.changed = true }
+    at
+}
+
+priv fn read_line(line: [u8], who: str, mut f: lookout.model.LogFacts, mut seen: Counted) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    let kind = c.str_or("type", "")?
+    if kind == "derived-from" { read_link(c, mut f)?; return }
+    let is_main = who == MAIN_SESSION
+    if is_main && kind == "api-request" { read_request(c, mut f)?; return }
+    if is_main && kind == "system" { read_notice(c, mut f)?; return }
+    if kind != "assistant" && kind != "user" { return }
+    let at_ns = time_of(c.str_or("timestamp", "")?)
+    if at_ns > 0 { f.last_ns = at_ns }
+    let msg = if c.opt_field("message")? is .Some(m) { m } else { return }
+    // Before counting, which marks the message as seen.
+    if is_main && kind == "assistant" { read_reply(c, msg, at_ns, mut f)? }
+    if kind == "assistant" { count_tokens(msg, mut f, mut seen)? }
+    let content = if msg.opt_field("content")? is .Some(x) { x } else { return }
+    if content.kind()? is .Array {
+        while content.next_elem()? is .Some(block) { read_block(c, block, kind, at_ns, who, mut f, mut seen.acts)? }
+    } else {
+        f.ending = text_ending(content.as_str()?)
+    }
+    if kind == "user" {
+        match f.ending {
+            // Looking for a mark that is absent walks the whole line, and lines with results
+            // are most of a log, so it is done only for the few whose call failed.
+            .ToolResult => note_refusal(c, msg, mut f, mut seen.acts)?,
+            .Text => if is_main { read_asked(c, msg, at_ns, mut f)? },
+            .Interrupted => stop_deeds(mut f, mut seen.acts),
+            .None | .ToolCall => {},
+        }
+        settle(mut seen.acts)
+    }
+}
+
+priv fn read_block(c: std.json.Cursor, block: std.json.Cursor, kind: str, at_ns: i64, who: str, mut f: lookout.model.LogFacts, mut acts: Acts) fails { std.json.Bad } {
+    let t = block.str_or("type", "")?
+    if t == "tool_use" && kind == "assistant" {
+        read_call(c, block, at_ns, who, mut f, mut acts)?
+        f.ending = .ToolCall
+    } else if t == "tool_result" {
+        finish_call(block.str_or("tool_use_id", "")?, at_ns, mut f, mut acts)
+        f.ending = .ToolResult
+    } else if t == "text" {
+        f.ending = text_ending(block.str_or("text", "")?)
+    }
+}
+
+priv fn text_ending(text: str) -> lookout.model.Ending {
+    if text.starts_with("[Request interrupted") { .Interrupted } else { .Text }
+}
+
+/// `line` is the whole log line, looked into for the folder only when it holds a call.
+priv fn read_call(line: std.json.Cursor, block: std.json.Cursor, at_ns: i64, who: str, mut f: lookout.model.LogFacts, mut acts: Acts) fails { std.json.Bad } {
+    let tool = block.str_or("name", "?")?
+    let id = block.str_or("id", "")?
+    if !first_time(id, mut acts) { return }
+    let input = lookout.model.ToolInput {}
+    if block.opt_field("input")? is .Some(i) {
+        input = lookout.model.ToolInput {
+            description: text_field(i, "description")?,
+            file_path: path_field(i)?,
+            path: text_field(i, "path")?,
+            pattern: text_field(i, "pattern")?,
+            query: text_field(i, "query")?,
+            url: text_field(i, "url")?,
+            command: text_field(i, "command")?,
+            action: text_field(i, "action")?,
+        }
+        if tool.starts_with(lookout.model.BROWSER_PREFIX) { read_tabs(tool, i, id, at_ns, who, mut f)? }
+    }
+    remember_time(at_ns, mut f)
+    // Cleaned once, here: no raw command leaves the reader, by a step or by a deed.
+    let say = safe_phrase(lookout.model.phrase_for(tool, input))
+    note_call(tool, input, id, at_ns, text_field(line, "cwd")?, say, mut f, mut acts)
+    f.steps.push(lookout.model.Step { call_id: id, at_ns, say, done: false })
+    if f.steps.len() > KEEP_STEPS { let _ = f.steps.remove(0) ?? return }
+}
+
+priv fn remember_time(at_ns: i64, mut f: lookout.model.LogFacts) {
+    f.recent_calls.push(at_ns)
+    f.recent_calls.retain { earlier => earlier >= at_ns - RECENT_NS }
+}
+
+/// A field that is missing or not text reads as "".
+priv fn text_field(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    if c.opt_field(key)? is .Some(v) {
+        if v.kind()? is .Str { return v.as_str()? }
+    }
+    ""
+}
+
+/// Notebook tools name their file differently.
+priv fn path_field(input: std.json.Cursor) -> str fails { std.json.Bad } {
+    let path = text_field(input, "file_path")?
+    if path.is_empty() { text_field(input, "notebook_path")? } else { path }
+}
+
+priv fn finish_call(id: str, at_ns: i64, mut f: lookout.model.LogFacts, mut acts: Acts) {
+    finish_deed(id, mut f, mut acts)
+    for i in 0..f.steps.len() { if f.steps[i].call_id == id { f.steps[i].done = true } }
+    for i in 0..f.tab_uses.len() { if f.tab_uses[i].call_id == id { f.tab_uses[i].end_ns = at_ns } }
+}
+
+/// After /clear the new log names the old session; helpers started earlier stay there.
+priv fn read_link(c: std.json.Cursor, mut f: lookout.model.LogFacts) fails { std.json.Bad } {
+    if c.opt_field("sessions")? is .Some(list) {
+        let items = list
+        while items.next_elem()? is .Some(s) {
+            if s.str_or("via", "")? == "clear" { f.before_clear = text_field(s, "id")? }
+        }
+    }
+}
+
+priv fn time_of(text: str) -> i64 {
+    try { std.time.parse_rfc3339(text)?.ns } catch { std.Malformed { .. } => 0 }
+}

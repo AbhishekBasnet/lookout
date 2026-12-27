@@ -1,0 +1,132 @@
+/// PURPOSE  The risky commands of a session: the list, the one line near the top of the page,
+///          and a word when an agent's newest calls keep reporting errors.
+/// WHY      This is what someone may have to act on, so it comes before the rest of the work.
+/// RULES    A glyph and a word, never colour alone. Red only for dangerous; careful is grey,
+///          since amber means "needs you". Never call anything safe. A refused command never
+///          reads as if it ran.
+/// EFFECTS  none
+namespace lookout.screen
+
+/// How long a dangerous command stays near the top of the page.
+priv const ALERT_SECONDS: u64 = 3600
+priv const MOST_DANGEROUS: u64 = 8
+priv const MOST_CAREFUL: u64 = 5
+priv const ERRORS_IN_A_ROW: u64 = 3
+
+priv fn risk_badge(risk: lookout.model.Risk) -> Badge {
+    match risk {
+        .Dangerous => badge("▲", "Dangerous", trouble_ink()),
+        .Careful => badge("△", "Careful", soft_ink()),
+        .Ordinary => badge("·", "Ordinary", faint_ink()),
+    }
+}
+
+priv fn risky_section(s: State, x: lookout.model.Session, calls: Vec<Call>, width: u64) -> Vec<Line> {
+    if !x.log_found { return [] }
+    let dangerous: Vec<u64> = []
+    let careful: Vec<u64> = []
+    for i in 0..calls.len() {
+        match calls[i].deed.reach.risk {
+            .Dangerous => dangerous.push(i),
+            .Careful => careful.push(i),
+            .Ordinary => {},
+        }
+    }
+    let note = ""
+    if !dangerous.is_empty() { note = "${dangerous.len()} dangerous" }
+    if !careful.is_empty() { note.push("${if note.is_empty() { "" } else { " · " }}${careful.len()} careful") }
+    let out: Vec<Line> = [section("Risky commands", note, width)]
+    if note.is_empty() { append(mut out, wrapped("Nothing risky spotted in what I can see.", soft_ink(), 0, width)) }
+    for (found, most, word) in [(dangerous, MOST_DANGEROUS, "dangerous"), (careful, MOST_CAREFUL, "careful")] {
+        for i in 0..std.num.min(found.len(), most) { append(mut out, risky_rows(s, calls[found[i]], width)) }
+        if found.len() > most { out.push(one("  and ${found.len() - most} older $word ones", faint_ink())) }
+    }
+    out.push(blank())
+    out
+}
+
+priv fn risky_rows(s: State, c: Call, width: u64) -> Vec<Line> {
+    let look = risk_badge(c.deed.reach.risk)
+    let why = if happened(c.outcome) { c.deed.reach.why.clone() } else { "Not run: ${c.deed.reach.why}" }
+    let age: Vec<Span> = [span(ago(age_of(s, c.deed)), faint_ink())]
+    let head: Vec<Span> = [strong("${look.glyph} ${look.word}", look.ink)]
+    let out: Vec<Line> = []
+    if spans_width(head) + columns_of(why) + spans_width(age) + 3 <= width {
+        head.push(span("  $why", text_ink()))
+        out.push(line(spread(head, age, width)))
+    } else {
+        out.push(line(spread(head, age, width)))
+        append(mut out, set_in(why, text_ink(), 2, 3, width))
+    }
+    append(mut out, set_in("${c.who} · ${said_of(s, c.deed)}", soft_ink(), 2, if is_technical(s) { 4 } else { 2 }, width))
+    let status = match c.outcome {
+        .Ran => "",
+        .Running => "Still running, for ${lookout.model.age_words(age_of(s, c.deed))}.",
+        .Waiting => "Waiting for your OK.",
+        .NoResult => "No result was seen.",
+        .Failed => "It reported an error, so it may have done only part of it.",
+        .Refused => "You didn't let it. It did not run.",
+        .Blocked => "A rule blocked it. It did not run.",
+    }
+    if !status.is_empty() { append(mut out, set_in(status, text_ink(), 2, 2, width)) }
+    out
+}
+
+/// One line for the newest dangerous command of the last hour. One that ran comes before one
+/// that was stopped.
+priv fn danger_alert(s: State, x: lookout.model.Session, width: u64) -> Vec<Line> {
+    let calls = calls_of(s, x)
+    let found: Vec<u64> = []
+    for i in 0..calls.len() {
+        if calls[i].deed.reach.risk is .Dangerous && age_of(s, calls[i].deed) <= ALERT_SECONDS { found.push(i) }
+    }
+    if found.is_empty() { return [] }
+    let pick = found[0]
+    for i in found { if happened(calls[i].outcome) { pick = i
+        break } }
+    let c = calls[pick].clone()
+    let how = match c.outcome {
+        .Ran => "",
+        .Running => ", running now",
+        .Waiting => ", waiting for your OK",
+        .NoResult => ", no result seen",
+        .Failed => ", reported an error",
+        .Refused => ", you didn't let it",
+        .Blocked => ", blocked by a rule",
+    }
+    let look = risk_badge(.Dangerous)
+    let left: Vec<Span> = [strong("${look.glyph} ${look.word}$how", look.ink), span(": ${c.deed.reach.why}", text_ink())]
+    let age = ago(age_of(s, c.deed))
+    let more = if found.len() > 1 { "$age, ${found.len() - 1} more" } else { age.clone() }
+    // What it could do matters more than when: the list below has the ages too.
+    let room = width - std.num.min(width, spans_width(left) + 1)
+    let end = if columns_of(more) <= room { more } else if columns_of(age) <= room { age } else { "" }
+    [line(if end.is_empty() { clip(left, width) } else { spread(left, [span(end, faint_ink())], width) })]
+}
+
+/// How many of an agent's newest finished calls in a row reported an error.
+priv fn errors_in_a_row(deeds: Vec<lookout.model.Deed>) -> u64 {
+    let n = 0u64
+    for back in 0..deeds.len() {
+        let i = deeds.len() - 1 - back
+        if !deeds[i].done || !(deeds[i].refusal is .NotRefused) { continue }
+        if !deeds[i].failed { break }
+        n += 1
+    }
+    n
+}
+
+/// Quoted, as a helper's job reads like part of the sentence.
+priv fn quoted_name(job: str) -> str { if job.is_empty() { "a helper" } else { "\"$job\"" } }
+
+priv fn error_runs(x: lookout.model.Session, width: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let mine = errors_in_a_row(x.facts.deeds)
+    if mine >= ERRORS_IN_A_ROW { append(mut out, wrapped("The last $mine things the main session tried reported an error.", text_ink(), 0, width)) }
+    for h in x.helpers {
+        let n = errors_in_a_row(h.facts.deeds)
+        if n >= ERRORS_IN_A_ROW { append(mut out, wrapped("The last $n things ${quoted_name(h.job)} tried reported an error.", text_ink(), 0, width)) }
+    }
+    if !out.is_empty() { out.push(blank()) }
+    out
+}

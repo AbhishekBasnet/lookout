@@ -1,0 +1,92 @@
+/// PURPOSE  Check every decision made before typing into a session, with made-up sessions,
+///          programs and tmux output. tmux is never run.
+/// WHY      A wrong "go ahead" types into a session, so each refusal is tried.
+/// EFFECTS  std.sys.Fs (in memory)
+namespace lookout.action
+
+priv fn kw_session(status: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/home/me/.claude/sessions")?
+    std.sys.write_text("/home/me/.claude/sessions/500.json", "{\"pid\":500,\"procStart\":\"77\",\"tmux\":\"work:@1.%2\",\"status\":\"$status\"}")?
+}
+
+priv fn kw_resting() -> Option<Refusal> needs { std.sys.Fs } {
+    try { check_resting("/home/me", 500, "77")?; .None } catch { e => .Some(e) }
+}
+
+priv fn kw_spot(pane: str, text: str) -> str needs { std.sys.Fs } {
+    try { let s = check_spot(Target { pid: 500, pane: pane.clone() }, text)?; "${s.pane} ${s.pid} ${s.x} ${s.y}" } catch { e => "${e}" }
+}
+
+priv fn kw_box(screen: str) -> Option<Refusal> {
+    try { check_box(Spot { pane: "%2", pid: 200, x: 2, y: 1, in_mode: false, linked: false }, screen)?; .None } catch { e => .Some(e) }
+}
+
+test "only a session that says it is idle is resting" {
+    provide { std.sys.MemFs } {
+        assert kw_resting() is .Some(.ListUnreadable)
+        kw_session("busy")?
+        assert kw_resting() is .Some(.NotResting)
+        kw_session("")?
+        assert kw_resting() is .Some(.NotResting)
+        kw_session("idle")?
+        assert kw_resting() is .None
+    }
+}
+
+test "the pane must be the one asked for, hold Claude, and be neither linked nor scrolled" {
+    provide { std.sys.MemFs } {
+        fake_program(200, 1, "5")?
+        fake_program(500, 200, "77")?
+        assert kw_spot("%2", "%2 200 2 30 0 0\n") == "%2 200 2 30"
+        for bad in ["", "%2 200 2 30 0", "%2 200 2 30 0 0 0", "%3 200 2 30 0 0", "%2 x 2 30 0 0", "%2 200 -1 30 0 0"] {
+            assert kw_spot("%2", bad) == "Refusal.PaneMissing"
+        }
+        assert kw_spot("%2", "%2 300 2 30 0 0") == "Refusal.OtherTmux"
+        assert kw_spot("%2", "%2 200 2 30 0 1") == "Refusal.PanesLinked"
+        assert kw_spot("%2", "%2 200 2 30 1 0") == "Refusal.BoxNotSeen"
+        assert kw_spot("%2", "%2 200 2 30 0 ?") == "Refusal.PanesLinked"
+        assert kw_spot("%1;x", "%1;x 200 2 30 0 0") == "Refusal.PaneMissing"
+    }
+}
+
+test "only a pane number goes into a tmux command" {
+    for bad in ["%1; kill-server", "%", "", "12", "%1a"] { assert !is_pane_id(bad) }
+    assert is_pane_id("%12")
+}
+
+test "the box must be seen and empty" {
+    assert kw_box("───\n❯\u{a0}\n───") is .None
+    assert kw_box("───\n❯\u{a0}half\n───") is .Some(.BoxHasText)
+    assert kw_box("menu") is .Some(.BoxNotSeen)
+}
+
+test "tmux is asked to check again in the step that types" {
+    let spot = Spot { pane: "%2", pid: 200, x: 7, y: 30, in_mode: false, linked: false }
+    assert still_empty(spot) == "#{&&:#{==:#{cursor_x},2},#{&&:#{==:#{cursor_y},30},#{&&:#{==:#{pane_pid},200},#{&&:#{==:#{pane_in_mode},0},#{==:#{pane_synchronized},0}}}}}"
+    assert typing("%2") == "send-keys -t %2 -l 'Keeping this conversation ready. Please reply only: ok. Do not start or continue any work.'"
+}
+
+test "Enter goes by itself, only with the cursor where the message was seen" {
+    let spot = Spot { pane: "%2", pid: 200, x: 7, y: 31, in_mode: false, linked: false }
+    assert unchanged(spot, spot.x, spot.y) == "#{&&:#{==:#{cursor_x},7},#{&&:#{==:#{cursor_y},31},#{&&:#{==:#{pane_pid},200},#{&&:#{==:#{pane_in_mode},0},#{==:#{pane_synchronized},0}}}}}"
+    assert enter("%2") == "send-keys -t %2 Enter"
+    assert !std.text.contains(typing("%2"), "Enter")
+}
+
+test "text left unsent is never said to be nothing" {
+    assert warm_sentence(.LeftInBox) == "My message is in that session's box but wasn't sent. Please look there: send it or delete it."
+    assert sentence(.LeftInBox) == warm_sentence(.LeftInBox)
+    assert !std.text.contains(warm_sentence(.MaybeTyped), "nothing")
+}
+
+test "the message can be quoted for tmux and is one line" {
+    for mark in ["'", "\"", "$$", "#", ";", "\\", "\n", "\r"] {
+        assert !std.text.contains(lookout.model.KEEP_WARM_MESSAGE, mark)
+    }
+}
+
+test "keep warm never says it stayed here" {
+    for reason in [Refusal.ListUnreadable, .SessionEnded, .SessionOutsideTmux, .TmuxSilent, .PaneMissing, .OtherTmux] {
+        assert !std.text.contains(warm_sentence(reason), "stayed")
+    }
+}

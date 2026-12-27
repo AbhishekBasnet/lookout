@@ -1,0 +1,31 @@
+namespace lookout.reader
+
+priv const TABLE: str = r#"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 957045 1 0000 100 0 0 10 0
+   1: 0100007F:0050 0100007F:C350 01 00000000:00000000 00:00000000 00000000  1000        0 11 1 0000 100 0 0 10 0
+   2: 00000000000000000000000000000000:0BB8 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12 1
+"#
+
+test "only listening sockets are kept, with their ports" {
+    let found = std.Map.new<u64, u64>()
+    add_listening(TABLE, mut found)
+    add_listening("garbage 0A \n", mut found)
+    assert found.len() == 2
+    assert found.lookup(957045) == Option<u64>.Some(8080)
+    assert found.lookup(12) == Option<u64>.Some(3000)
+}
+
+test "a program's ports are its listening file numbers, once each" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc/7/fdinfo")?
+        std.sys.write_text("/proc/7/fdinfo/3", "pos:\t0\nino:\t12\n")?
+        std.sys.write_text("/proc/7/fdinfo/4", "pos:\t0\nino:\t13\n")?
+        std.sys.write_text("/proc/7/fdinfo/5", "pos:\t0\nino:\t99\n")?
+        std.sys.write_text("/proc/7/fdinfo/6", "nonsense")?
+        let listening = std.Map.new<u64, u64>()
+        listening.insert(12, 3000)
+        listening.insert(13, 3000)
+        assert ports_of(7, listening) == [3000u64]
+        assert ports_of(8, listening).is_empty()
+    }
+}

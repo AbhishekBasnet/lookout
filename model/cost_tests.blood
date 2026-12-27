@@ -1,0 +1,64 @@
+namespace lookout.model
+
+priv fn nanos(model: str, u: Usage) -> u64 { cost_of(model, u) ?? 1 }
+
+test "the example on Anthropic's pricing page comes out the same" {
+    // 10,000 new, 40,000 from the cache and 15,000 written: 0.04 + 0.008 + 0.30 dollars.
+    let u = Usage { fresh: 10000, reread: 40000, written: 15000 }
+    assert nanos("claude-opus-5-6", u) == 348000000
+    assert nanos("claude-opus-5-6", Usage { fast: true, ..u }) == 696000000
+    assert nanos("claude-opus-5-6", Usage { us_only: true, ..u }) == 382800000
+    assert nanos("claude-opus-5-6", Usage { searches: 3, ..u }) == 378000000
+}
+
+test "storing for five minutes and for an hour cost different amounts" {
+    assert nanos("claude-sonnet-5-6", Usage { stored_short: 1000000 }) == 2500000000
+    assert nanos("claude-sonnet-5-6", Usage { stored_long: 1000000 }) == 4000000000
+    assert nanos("claude-haiku-5-5", Usage { stored_short: 1000 }) == 125000
+}
+
+test "haiku 5.5 costs more when the whole prompt is over 100,000 tokens" {
+    assert nanos("claude-haiku-5-5", Usage { fresh: 1000, reread: 99000 }) == 1090000
+    assert nanos("claude-haiku-5-5", Usage { fresh: 1001, reread: 99000 }) == 5450500
+}
+
+test "a dated or long-context name has the price of the plain one, and close names stay apart" {
+    let u = Usage { written: 1 }
+    assert nanos("claude-haiku-4-5-20251001", u) == 5000
+    assert nanos("claude-opus-4-20250514", u) == 75000
+    assert nanos("claude-opus-4-8", u) == 25000
+    assert nanos("claude-opus-5-6[1m]", u) == 20000
+}
+
+test "an unknown price is never guessed" {
+    let u = Usage { fresh: 5, written: 5 }
+    for model in ["", "claude-opus-9", "claude-opus-5-7", "gpt", "-20250101", "[1m]", "é-20250101"] { assert cost_of(model, u) is .None }
+    assert cost_of("claude-sonnet-5-6", Usage { fast: true, ..u }) is .None
+    let mixed = both(spend_of("claude-opus-9", u), spend_of("claude-opus-5-6", Usage { written: 1000000 }))
+    assert mixed.unpriced == 1 && mixed.written == 1000005
+    assert cost_words(mixed) == "at least $$20.00"
+    assert cost_words(spend_of("claude-opus-9", u)) == "not known"
+    assert spend_of("<synthetic>", Usage {}) == Spend {}
+}
+
+test "money is rounded to the cent and tiny amounts are not shown as nothing" {
+    assert money_words(3074999999) == "$$3.07"
+    assert money_words(3075000000) == "$$3.08"
+    assert money_words(1999999999) == "$$2.00"
+    assert money_words(9999999) == "less than $$0.01"
+    assert cost_words(Spend { nanos: 274272000000 }) == "about $$274.27"
+    assert cost_words(Spend { nanos: 5 }) == "less than $$0.01"
+}
+
+test "absurd counts never overflow" {
+    let most = 18446744073709551615u64
+    let s = spend_of("claude-opus-5-6", Usage { fresh: most, reread: most, stored_short: most, stored_long: most, written: most, searches: most, fast: true, us_only: true })
+    let twice = both(s, s)
+    assert twice.nanos == most && reread_percent(twice) == 100
+    assert money_words(most).starts_with("$$")
+}
+
+test "the share read from the cache" {
+    assert reread_percent(Spend { input: 1200000, reread: 1100000 }) == 91
+    assert reread_percent(Spend { input: 10, reread: 10 }) == 0
+}

@@ -1,0 +1,161 @@
+/// PURPOSE  Take one Snapshot: every live session, its helpers and its browser use.
+/// WHY      This is the only place that joins the small files, the logs and the rules, so
+///          the whole data flow can be read top to bottom here.
+/// EFFECTS  std.sys.Fs (read only), std.sys.Clock
+namespace lookout.reader
+
+priv const PULSE_MINUTES: u64 = 10
+
+/// What is kept between looks: how far each log has been read.
+pub struct Memory {
+    priv logs: std.Map<str, lookout.model.LogFacts>,
+    priv homes: std.Map<str, str>,
+    // For counting each message once: the ids of each log, and what each session found shared.
+    priv counted: std.Map<str, Counted>,
+    priv shared: std.Map<str, Shared>,
+    priv revs: u64,
+    // Listening ports of the running programs; see programs/cache.blood.
+    priv ports: PortCache,
+    // What the look now running could not read; handed to its Snapshot.
+    priv unread: Vec<str>,
+}
+
+pub fn Memory.new() -> Memory {
+    Memory { logs: std.Map.new<str, lookout.model.LogFacts>(), homes: std.Map.new<str, str>(), counted: std.Map.new<str, Counted>(), shared: std.Map.new<str, Shared>(), revs: 0, ports: new_port_cache(), unread: [] }
+}
+
+pub fn look(home: str, mut mem: Memory) -> lookout.model.Snapshot needs { std.sys.Fs, std.sys.Clock } {
+    let now_ns = std.sys.Clock.wall().ns
+    let sessions: Vec<lookout.model.Session> = []
+    let problem = ""
+    try {
+        for e in read_entries(home, mut mem.unread)? {
+            if is_running(e.pid, e.proc_start) { sessions.push(look_at_session(home, e, now_ns, mut mem)) }
+        }
+    } catch { std.sys.IoError { kind, .. } => { problem = list_problem(kind) } }
+    sessions.sort_by { a, b => a.pid.cmp(b.pid) }
+    fill_ports(mut sessions, now_ns, mut mem.ports)
+    let unread = std.mem.take(mut mem.unread)
+    lookout.model.Snapshot { taken_ns: now_ns, sessions, problem, unread }
+}
+
+priv fn list_problem(kind: std.sys.IoKind) -> str {
+    if kind is .NotFound { return "I can't find Claude's session list. Has Claude Code been used on this computer?" }
+    "I'm not able to read Claude's session list."
+}
+
+/// A time from a session file as an age. No time, or an absurd one, is age 0.
+priv fn status_age_s(since_ms: u64, now_ns: i64) -> u64 {
+    if since_ms == 0 || since_ms > 9000000000000 { return 0 }
+    lookout.model.seconds_between(since_ms.to_i64() * 1000000, now_ns)
+}
+
+priv fn shown_name(e: Entry) -> str {
+    if e.name.is_empty() { lookout.model.file_name(e.folder) } else { e.name.clone() }
+}
+
+/// What a session's logs say. `ahead.blood` reads them through here too, so that reading
+/// early can't follow other rules than a look does.
+priv struct Logs { project: str, facts: lookout.model.LogFacts, helpers: Vec<lookout.model.Helper> }
+
+priv fn logs_of(home: str, e: Entry, state: lookout.model.SessionState, now_ns: i64, mut mem: Memory) -> Logs needs { std.sys.Fs } {
+    let project = project_of(home, e, mut mem)
+    let facts = lookout.model.LogFacts {}
+    let helpers: Vec<lookout.model.Helper> = []
+    if !project.is_empty() {
+        let main = std.path.join(project, "${e.id}.jsonl")
+        facts = facts_of(main, MAIN_SESSION, mut mem)
+        let own = std.path.join(project, e.id)
+        helpers = list_helpers(own, state, now_ns, mut mem)
+        let paths: Vec<str> = []
+        for h in helpers { paths.push(helper_log(own, h.id)) }
+        if !facts.before_clear.is_empty() && facts.before_clear != e.id {
+            let old = std.path.join(project, facts.before_clear)
+            for h in list_helpers(old, state, now_ns, mut mem) {
+                if h.state is .Working | .Quiet {
+                    paths.push(helper_log(old, h.id))
+                    helpers.push(h.clone())
+                }
+            }
+        }
+        count_once(main, paths, mut helpers, mut mem)
+    }
+    helpers.sort_by { a, b => helper_order(a).cmp(helper_order(b)) }
+    Logs { project, facts, helpers }
+}
+
+priv fn look_at_session(home: str, e: Entry, now_ns: i64, mut mem: Memory) -> lookout.model.Session needs { std.sys.Fs } {
+    let state = lookout.model.session_state(e.status)
+    let logs = logs_of(home, e, state, now_ns, mut mem)
+    let Logs { project, facts, helpers } = logs
+    let programs = programs_of(e.pid, mut mem.ports)
+    lookout.model.Session {
+        pid: e.pid,
+        proc_start: e.proc_start.clone(),
+        id: e.id.clone(),
+        name: shown_name(e),
+        folder: short_folder(home, e.folder),
+        state,
+        waiting_for: e.waiting_for.clone(),
+        state_age_s: status_age_s(e.since_ms, now_ns),
+        pane: e.pane.clone(),
+        has_browser: has_browser(e.pid),
+        log_found: !project.is_empty(),
+        pulse: pulse_of(facts, helpers, now_ns),
+        warnings: warnings_of(facts, helpers, now_ns),
+        cache: if project.is_empty() { .NotKnown } else { lookout.model.cache_state(facts, state, now_ns) },
+        size: lookout.model.talk_size(facts.context),
+        programs,
+        facts,
+        helpers,
+    }
+}
+
+priv fn project_of(home: str, e: Entry, mut mem: Memory) -> str needs { std.sys.Fs } {
+    if mem.homes.get_cloned(e.id) is .Some(p) { return p }
+    let p = find_project(home, e.folder, e.id, mut mem.unread)
+    if !p.is_empty() { mem.homes.insert(e.id.clone(), p.clone()) }
+    p
+}
+
+priv fn facts_of(path: str, who: str, mut mem: Memory) -> lookout.model.LogFacts needs { std.sys.Fs } {
+    let f = mem.logs.take_or(path, lookout.model.LogFacts {})
+    f.read = .Complete
+    let seen = mem.counted.take_or(path, no_ids())
+    try { catch_up(path, who, mut f, mut seen)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) {
+                f.read = .Unreadable
+                mem.unread.push(path.clone())
+            }
+        }
+    }
+    if seen.changed {
+        mem.revs += 1
+        seen.rev = mem.revs
+        seen.changed = false
+    }
+    mem.counted.insert(path.clone(), seen)
+    mem.logs.insert(path.clone(), f.clone())
+    f
+}
+
+/// Tool calls per minute for the last ten minutes, oldest first.
+priv fn pulse_of(f: lookout.model.LogFacts, helpers: Vec<lookout.model.Helper>, now_ns: i64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in 0..PULSE_MINUTES { out.push(0) }
+    add_pulse(f, now_ns, mut out)
+    for h in helpers { add_pulse(h.facts, now_ns, mut out) }
+    out
+}
+
+priv fn add_pulse(f: lookout.model.LogFacts, now_ns: i64, mut out: Vec<u64>) {
+    for at_ns in f.recent_calls {
+        let minutes = lookout.model.seconds_between(at_ns, now_ns) / 60
+        if minutes < PULSE_MINUTES { out[PULSE_MINUTES - 1 - minutes] += 1 }
+    }
+}
+
+priv fn short_folder(home: str, folder: str) -> str {
+    if folder == home || folder.starts_with("$home/") { std.text.replace(folder, home, "~") } else { folder.clone() }
+}

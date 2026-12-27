@@ -1,0 +1,54 @@
+/// PURPOSE  Run one short program with a time limit and capture what it prints.
+/// WHY      The only place that starts programs, so the limits are checked in one spot.
+/// RULES    Arguments go as a list, never through a shell. The child gets no input and no
+///          terminal of its own, and is killed when time runs out.
+/// EFFECTS  std.sys.Process, std.sys.Clock
+namespace lookout.action
+
+priv const TIME_LIMIT_MS: u64 = 2000
+priv const OUTPUT_LIMIT: u64 = 1048576
+
+/// What the program printed, or .None if it did not start, finish in time and succeed.
+priv fn run(argv: [str]) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(argv[0])
+    for a in argv[1..argv.len()] { std.sys.arg(mut cmd, a) }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let deadline = std.sys.Clock.now() + TIME_LIMIT_MS * 1000000
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        let out = std.bytes.Bytes.new()
+        let succeeded = read_to_end(mut child, mut out, deadline) && exited_well(mut child, deadline)
+        std.sys.IoChild.abort(move child)
+        if succeeded { .Some(std.text.from_utf8_lossy(out.view_of())) } else { .None }
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn time_left(deadline: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if deadline > now { deadline - now } else { 0 }
+}
+
+/// True when the output ended by itself, inside the time and size limits.
+priv fn read_to_end(mut child: std.sys.IoChild, mut out: std.bytes.Bytes, deadline: u64) -> bool needs { std.sys.Clock } {
+    while out.len() <= OUTPUT_LIMIT {
+        let left = time_left(deadline)
+        if left == 0 { return false }
+        try {
+            if child.read_stdout_within(mut out, left)? == 0 { return time_left(deadline) > 0 }
+        } catch { std.sys.IoError { .. } => { return false } }
+    }
+    false
+}
+
+priv fn exited_well(mut child: std.sys.IoChild, deadline: u64) -> bool needs { std.sys.Clock } {
+    try {
+        match child.wait_within(std.num.max<u64>(time_left(deadline), 1))? {
+            .Some(exit) => match exit {
+                .Code { code } => code == 0,
+                .Signal { number } => false,
+                .Unknown => false,
+            },
+            .None => false,
+        }
+    } catch { std.sys.IoError { .. } => false }
+}

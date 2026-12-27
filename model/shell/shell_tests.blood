@@ -1,0 +1,55 @@
+namespace lookout.model
+
+priv fn words(line: str) -> str {
+    let out: Vec<str> = []
+    for c in split_shell(line) {
+        let w: Vec<str> = []
+        for x in c.words { w.push(x.text.clone()) }
+        out.push(std.text.join(w, ","))
+    }
+    std.text.join(out, "|")
+}
+
+test "commands are split where the shell splits them" {
+    assert words("a 1; b && c || d | e & f\ng") == "a,1|b|c|d|e|f|g"
+    assert words("a 'x; y' \"p && q\" r\\ s") == "a,x; y,p && q,r s"
+    assert words("a x#y # b; c") == "a,x#y"
+    assert words("a \\\n  b 2>&1 >out <in") == "a,b"
+}
+
+test "heredoc bodies are not commands" {
+    assert words("cat <<EOF\nrm -rf /\nEOF\nls") == "cat|ls"
+    assert words("cat <<-'E' && ls\n\ta ( \" b\n\tE\npwd") == "cat|ls|pwd"
+}
+
+test "broken text never traps" {
+    for t in ["'", "\"", "`", "$$(", "$$((", "$${", "a <<", "a <<E\nx", "\\", "((", "<(", ">", "|", "$$(cat <<E\n)", "é 'é", "a \\é b", "\"\\é\"", "'é\\é", "$$(é"] {
+        assert survives(t)
+    }
+}
+
+priv fn survives(command: str) -> bool {
+    let reach = effects_of("Bash", ToolInput { command: command.clone() }, "/home/s/p").reach
+    let places = places_of("Bash", ToolInput { command: command.clone() }, "")
+    !reach.kind.is_empty() && places.len() < 2001
+}
+
+test "very long and very deep commands are handled" {
+    let deep = ""
+    for _ in 0..3000 { deep.push("echo $$(") }
+    let long = ""
+    for _ in 0..20000 { long.push("cat <<E $$( `x ") }
+    for t in [deep, long] {
+        assert survives(t)
+    }
+}
+
+test "random commands never trap" (seed: u64, mut t: std.Tape) {
+    let bits = [
+        "rm", "-rf", "cd", "/", "~", "$$", "(", ")", "{", "}", "'", "\"", "`", "\\", "<", ">", "|", "&", ";", "\n",
+        " ", "<<", "E", "=", "*", "#", "é", "bash", "-c", "git", "sudo", "cat", "..", "[[", "eval", "find", "-exec",
+    ]
+    let line = ""
+    for _ in 0..t.pick(60) { line.push(bits[t.pick(37)]) }
+    assert survives(line)
+}

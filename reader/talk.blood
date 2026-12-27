@@ -1,0 +1,180 @@
+/// PURPOSE  Keep the two pieces of conversation the session page shows: what the person last
+///          asked, and Claude's last reply.
+/// WHY      It is the most private text the app touches, so all handling of it before the
+///          screen is in this one file.
+/// RULES    Only tidied, capped excerpts leave this file. Nothing here is ever written down.
+/// EFFECTS  none
+namespace lookout.reader
+
+priv const LONGEST: u64 = 600
+// Shorter words that start like a key are usually just words.
+priv const SHORTEST_KEY: u64 = 16
+priv const LONGEST_RUN: u64 = 32
+
+/// Messages Claude Code sends by itself are "user" lines too; only a person's say "human".
+priv fn read_asked(c: std.json.Cursor, msg: std.json.Cursor, at_ns: i64, mut f: lookout.model.LogFacts) fails { std.json.Bad } {
+    let sender = if c.opt_field("origin")? is .Some(origin) { text_field(origin, "kind")? } else { "" }
+    if sender != "human" { return }
+    let text = text_of(msg)?
+    // Lookout's own keep-warm message and its "ok" must not replace what the person asked.
+    f.talk.keeping = text.trim() == lookout.model.KEEP_WARM_MESSAGE
+    if f.talk.keeping { return }
+    f.talk.asked = excerpt(std.text.join(paragraphs(text), " "))
+    f.talk.asked_ns = at_ns
+}
+
+/// Only the reply that ends a turn: what Claude says between two tool calls is not an answer.
+priv fn read_said(msg: std.json.Cursor, at_ns: i64, mut f: lookout.model.LogFacts) fails { std.json.Bad } {
+    let stop = text_field(msg, "stop_reason")?
+    if stop.is_empty() || stop == "tool_use" { return }
+    let text = text_of(msg)?
+    // The same message's thinking comes on a line of its own, without text.
+    if text.is_empty() { return }
+    // Only the one answer to it: Claude may later write by itself, when a helper finishes.
+    if f.talk.keeping {
+        f.talk.keeping = false
+        return
+    }
+    let parts = paragraphs(text)
+    f.talk.reply = if parts.len() == 0 { "" } else { excerpt(parts[0]) }
+    f.talk.question = if parts.len() > 0 && asks(parts[parts.len() - 1]) { excerpt(parts[parts.len() - 1]) } else { "" }
+    f.talk.reply_ns = at_ns
+}
+
+priv fn text_of(msg: std.json.Cursor) -> str fails { std.json.Bad } {
+    let content = if msg.opt_field("content")? is .Some(x) { x } else { return "" }
+    if content.kind()? is .Str { return content.as_str()? }
+    let out = ""
+    while content.next_elem()? is .Some(block) {
+        if text_field(block, "type")? == "text" {
+            if !out.is_empty() { out.push("\n\n") }
+            out.push(text_field(block, "text")?)
+        }
+    }
+    out
+}
+
+/// The prose, one string per paragraph. Code between ``` lines is dropped, as is everything
+/// after a ``` that is never closed.
+priv fn paragraphs(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let now = ""
+    let in_code = false
+    for line in text.split("\n") {
+        let words = line.trim()
+        if words.starts_with("```") { in_code = !in_code; continue }
+        if in_code { continue }
+        if words.is_empty() {
+            if !now.is_empty() { out.push(std.mem.take(mut now)) }
+            continue
+        }
+        if !now.is_empty() { now.push(" ") }
+        now.push(words)
+    }
+    if !now.is_empty() { out.push(now) }
+    out
+}
+
+/// Whether a paragraph's last mark is a question mark, looking past closing quotes and stars.
+priv fn asks(paragraph: str) -> bool { paragraph.trim_bytes({ b => b == 32 || b == 42 || b == 95 || b == 41 || b == 34 || b == 39 || b == 96 }).ends_with("?") }
+
+/// One safe, short line: no web addresses, no keys we can recognise, cut at a word.
+priv fn excerpt(paragraph: str) -> str {
+    let out = ""
+    let length = 0u64
+    for raw in paragraph.split_whitespace() {
+        let word = std.text.replace(std.text.replace(without_key(without_address(raw)), "**", ""), "`", "")
+        // A line that is only "#" marks a heading.
+        if word.is_empty() || word.trim_matches("#").is_empty() { continue }
+        let size = word.char_count()
+        if length + size + 1 > LONGEST {
+            if out.is_empty() { out = first_chars(word, LONGEST) }
+            return "$out…"
+        }
+        if !out.is_empty() { out.push(" ") }
+        out.push(word)
+        length += size + 1
+    }
+    out
+}
+
+priv fn first_chars(word: str, count: u64) -> str {
+    let out = ""
+    let n = 0u64
+    for c in word.chars() {
+        if n == count { break }
+        std.text.push_scalar(mut out, c)
+        n += 1
+    }
+    out
+}
+
+/// "[here](https://x.y/z)." -> "[here]((web address))." and "www.x.y" -> "(web address)".
+priv fn without_address(word: str) -> str {
+    let from = address_start(word)
+    if from == word.len() { return word.clone() }
+    let to = from
+    while to < word.len() && !closes(std.text.byte(word, to)) { to += 1 }
+    // A sentence's own full stop or question mark is not part of the address.
+    while to > from && ends_sentence(std.text.byte(word, to - 1)) { to -= 1 }
+    let rest: str = word[to..word.len()].clone()
+    "${word[0..from]}(web address)${without_address(rest)}"
+}
+
+/// Where the first web address starts, or the word's length if there is none.
+priv fn address_start(word: str) -> u64 {
+    let mark = std.text.find(word, "://") ?? word.len()
+    if mark < word.len() {
+        while mark > 0 && std.text.is_ascii_alnum(std.text.byte(word, mark - 1)) { mark -= 1 }
+    }
+    let www = std.text.find(std.text.ascii_lower_str(word), "www.") ?? word.len()
+    std.num.min(mark, www)
+}
+
+/// ) > ] " ' ` and |
+priv fn closes(b: u8) -> bool { b == 41 || b == 62 || b == 93 || b == 34 || b == 39 || b == 96 || b == 124 }
+
+/// . , ; : ! ?
+priv fn ends_sentence(b: u8) -> bool { b == 46 || b == 44 || b == 59 || b == 58 || b == 33 || b == 63 }
+
+/// Hides what is plainly a key: a well-known beginning, or a long run of letters and digits.
+/// It can't know a password that looks like a word, so it is a help and not a promise.
+priv fn without_key(word: str) -> str {
+    if has_key_start(word) || has_long_run(word) { "(hidden key)" } else { word.clone() }
+}
+
+priv fn has_key_start(word: str) -> bool {
+    if word.len() < SHORTEST_KEY { return false }
+    for start in ["sk-", "ghp_", "gho_", "ghs_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "AKIA", "AIza", "eyJ"] {
+        if starts_a_part(word, start) { return true }
+    }
+    false
+}
+
+/// "KEY=sk-1" has "sk-" at the start of a part; "task-1" does not.
+priv fn starts_a_part(word: str, start: str) -> bool {
+    let at = 0u64
+    while at < word.len() {
+        let found = std.text.find_from(word, start, at) ?? return false
+        if found == 0 || !std.text.is_ascii_alnum(std.text.byte(word, found - 1)) { return true }
+        at = found + 1
+    }
+    false
+}
+
+priv fn has_long_run(word: str) -> bool {
+    let run = 0u64
+    let digits = 0u64
+    for i in 0..word.len() {
+        let b = std.text.byte(word, i)
+        if std.text.is_ascii_alnum(b) {
+            run += 1
+            if std.text.is_ascii_digit(b) { digits += 1 }
+            if run >= LONGEST_RUN && digits > 0 && digits < run { return true }
+        } else {
+            run = 0
+            digits = 0
+        }
+    }
+    false
+}

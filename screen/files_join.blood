@@ -1,0 +1,175 @@
+/// PURPOSE  Join every agent's files and folders into one sorted list, one row for each path.
+/// WHY      Kept apart from the drawing: it can be thousands of paths on every frame.
+/// RULES    One file is written many ways ("/home/u/x", "~/x", "$$HOME/x", doubled slashes), so
+///          paths are made to one spelling before they are compared, or a clash is missed.
+/// EFFECTS  none
+namespace lookout.screen
+
+/// The heading a hidden path goes under; hide.blood writes paths that start with it.
+priv const HIDDEN_PLACE: str = "(hidden)/"
+
+/// Where on the computer a path is, in the order shown.
+@derive(Copy, Eq, Show)
+priv enum Area { Project, Home, System, Unknown }
+
+/// `writers` are the agents that changed or deleted it.
+priv struct Seen { area: Area, folder: str, name: str, touch: lookout.model.Touch, is_folder: bool, times: u64, at_ns: i64, who: Vec<str>, writers: Vec<str> }
+
+priv struct Found { rows: Vec<Seen>, older: u64 }
+
+priv fn strength(t: lookout.model.Touch) -> u64 { match t { .Looked => 0, .Changed => 1, .Deleted => 2 } }
+
+/// "/home/ann" for "/home/ann/notes.txt"; "" when the path is in no home folder.
+priv fn home_in(path: str) -> str {
+    if path == "/root" || path.starts_with("/root/") { return "/root" }
+    for start in ["/home/", "/Users/"] {
+        if !path.starts_with(start) { continue }
+        let end = try { path.find_from("/", start.len())? } catch { std.NotFound { .. } => path.len() }
+        let home: str = path[0..end].clone()
+        return home
+    }
+    ""
+}
+
+/// The home folder of the first path in one, of those where `tail` follows it; "" when none.
+priv fn home_among(visits: Vec<lookout.model.Visit>, tail: str) -> str {
+    for v in visits {
+        let home = home_in(v.path)
+        if !home.is_empty() && v.path[home.len()..v.path.len()].starts_with(tail) { return home }
+    }
+    ""
+}
+
+/// The one spelling of a path. Without a known home, a full path stays full.
+priv fn normal(path: str, home: str) -> str {
+    let out = path.clone()
+    while out.contains("//") { out = out.replace("//", "/") }
+    if out.len() > 1 && out.ends_with("/") {
+        let cut: str = out[0..out.len() - 1].clone()
+        out = cut
+    }
+    for start in ["$$HOME", "$${HOME}", home.clone()] {
+        // Asked byte by byte: building "$start/" for every path was most of the time here.
+        let under = out.starts_with(start) && (out.len() == start.len() || out.byte(start.len()) == '/')
+        if !start.is_empty() && under { return "~${out[start.len()..out.len()]}" }
+    }
+    out
+}
+
+/// Splits one path, already in its one spelling, into its area, the folder heading it goes
+/// under, and its name.
+priv fn placed(path: str, is_folder: bool, folder: str) -> (Area, str, str) {
+    if path.starts_with(HIDDEN_PLACE) {
+        let number: str = path[HIDDEN_PLACE.len()..path.len()].clone()
+        let word = if is_folder { "Folder" } else { "File" }
+        return (.Unknown, "Names hidden", "$word $number")
+    }
+    let tail = if is_folder { "/" } else { "" }
+    if path == folder { return (.Project, "", "the project folder") }
+    if path == "~" { return (.Home, "", "your home folder") }
+    let inside = "$folder/"
+    let project = !folder.is_empty() && path.starts_with(inside)
+    let rest = if project { path[inside.len()..path.len()].clone() } else { path.clone() }
+    let cut = 0u64
+    for i in 0..rest.len() { if rest.byte(i) == '/' && i + 1 < rest.len() { cut = i + 1 } }
+    let parent: str = rest[0..cut].clone()
+    let name = "${rest[cut..rest.len()]}$tail"
+    let area: Area = if project { .Project } else if path.starts_with("~") { .Home } else if path.starts_with("/") { .System } else { .Unknown }
+    (area, parent, name)
+}
+
+/// The layer a changed path is certain to be in; only the plain cases.
+priv fn layer_of(path: str, folder: str) -> Option<lookout.model.Layer> {
+    if !folder.is_empty() && (path == folder || path.starts_with("$folder/")) { return .Some(.Project) }
+    if path.starts_with("~/") { return .Some(.YourFiles) }
+    if path.starts_with("/etc/") { return .Some(.System) }
+    if path.starts_with("/dev/") { return .Some(.Hardware) }
+    .None
+}
+
+/// The layers in which some file or folder was changed or deleted.
+priv fn proven_layers(x: lookout.model.Session) -> Vec<lookout.model.Layer> {
+    let home = session_home(x)
+    let folder = normal(x.folder, home)
+    let paths: Vec<str> = []
+    add_written(x.facts.visits, mut paths)
+    for h in x.helpers { add_written(h.facts.visits, mut paths) }
+    let out: Vec<lookout.model.Layer> = []
+    for p in paths {
+        if layer_of(normal(p, home), folder) is .Some(l) && !out.contains(l) { out.push(l) }
+    }
+    out
+}
+
+priv fn add_written(visits: Vec<lookout.model.Visit>, mut paths: Vec<str>) {
+    for v in visits { if strength(v.touch) > 0 { paths.push(v.path.clone()) } }
+}
+
+/// The home folder, judged from every path of every agent: told by the project folder when
+/// that is written with "~", and else by the first home folder a path is in. Looks at the
+/// paths where they are, as collecting them copied them all.
+priv fn session_home(x: lookout.model.Session) -> str {
+    let tail: str = if x.folder.starts_with("~/") { x.folder[1..x.folder.len()].clone() } else { "" }
+    let home = home_of_agents(x, tail)
+    if home.is_empty() && !tail.is_empty() { home_of_agents(x, "") } else { home }
+}
+
+priv fn home_of_agents(x: lookout.model.Session, tail: str) -> str {
+    let home = home_among(x.facts.visits, tail)
+    if !home.is_empty() { return home }
+    for h in x.helpers {
+        let found = home_among(h.facts.visits, tail)
+        if !found.is_empty() { return found }
+    }
+    ""
+}
+
+priv struct Joined { path: str, touch: lookout.model.Touch, is_folder: bool, times: u64, at_ns: i64, who: Vec<str>, writers: Vec<str> }
+
+priv fn join_visits(who: str, home: str, visits: Vec<lookout.model.Visit>, mut at: Map<str, u64>, mut all: Vec<Joined>) {
+    for v in visits {
+        let path = normal(v.path, home)
+        let is_folder = v.is_folder || v.path.ends_with("/")
+        let found = at.lookup(path)
+        if found is .None {
+            at.insert(path.clone(), all.len())
+            all.push(Joined { path: path.clone(), touch: v.touch, is_folder, times: 0, at_ns: v.at_ns, who: [], writers: [] })
+        }
+        let i = found ?? (all.len() - 1)
+        if strength(v.touch) > strength(all[i].touch) { all[i].touch = v.touch }
+        all[i].times += v.times
+        all[i].at_ns = std.num.max(all[i].at_ns, v.at_ns)
+        all[i].is_folder = all[i].is_folder || is_folder
+        if !all[i].who.contains(who) { all[i].who.push(who.clone()) }
+        if strength(v.touch) > 0 && !all[i].writers.contains(who) { all[i].writers.push(who.clone()) }
+    }
+}
+
+priv fn area_rank(a: Area) -> u64 { match a { .Project => 0, .Home => 1, .System => 2, .Unknown => 3 } }
+
+/// Project first, then by folder; in a folder the deleted and changed ones come first.
+priv fn found_files(x: lookout.model.Session) -> Found {
+    let at = Map.new<str, u64>()
+    let all: Vec<Joined> = []
+    let home = session_home(x)
+    let folder = normal(x.folder, home)
+    join_visits(MAIN_AGENT, home, x.facts.visits, mut at, mut all)
+    let older = x.facts.more_visits
+    for h in x.helpers {
+        join_visits(agent_name(h.job), home, h.facts.visits, mut at, mut all)
+        older += h.facts.more_visits
+    }
+    let rows: Vec<Seen> = []
+    for j in all {
+        let (area, parent, name) = placed(j.path, j.is_folder, folder)
+        rows.push(Seen { area, folder: parent, name, touch: j.touch, is_folder: j.is_folder, times: j.times, at_ns: j.at_ns, who: j.who.clone(), writers: j.writers.clone() })
+    }
+    rows.sort_by { a, b =>
+        area_rank(a.area).cmp(area_rank(b.area))
+            .then(a.folder.cmp(b.folder))
+            .then(strength(b.touch).cmp(strength(a.touch)))
+            .then(b.at_ns.cmp(a.at_ns))
+            .then(a.name.cmp(b.name))
+    }
+    Found { rows, older }
+}

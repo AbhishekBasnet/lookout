@@ -1,0 +1,89 @@
+/// PURPOSE  Move the selection, and keep it on something real after each look.
+/// WHY      All cursor rules in one place; they are keyed by pid and helper id only.
+/// EFFECTS  none
+namespace lookout.screen
+
+priv fn index_of(sessions: Vec<lookout.model.Session>, pid: u64) -> Option<u64> {
+    for i in 0..sessions.len() { if sessions[i].pid == pid { return .Some(i) } }
+    .None
+}
+
+priv fn helper_index(x: lookout.model.Session, id: str) -> Option<u64> {
+    for i in 0..x.helpers.len() { if x.helpers[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn select_session(mut s: State, pid: u64) {
+    s.cursor = .Session { pid }
+    if index_of(sessions_of(s), pid) is .Some(i) { s.spot = i }
+}
+
+/// One step up or down the list.
+priv fn move_cursor(mut s: State, down: bool) {
+    let sessions = sessions_of(s)
+    if sessions.is_empty() { return }
+    let next = 0u64
+    if cursor_pid(s) is .Some(pid) {
+        let at = index_of(sessions, pid) ?? 0
+        next = if down { std.num.min(at + 1, sessions.len() - 1) } else if at > 0 { at - 1 } else { 0 }
+    }
+    let chosen = sessions[next].pid
+    select_session(mut s, chosen)
+}
+
+/// One step among the helpers on a session's page. False when there is none that way, so that
+/// the arrow scrolls instead. Going above the first shows the top of the page again.
+priv fn pick_next_helper(mut s: State, pid: u64, down: bool) -> bool {
+    let .Some(x) = find_session(s, pid) else { return false }
+    let at: Option<u64> = if s.cursor is .Helper { pid: _, id } { helper_index(x, id) } else { .None }
+    let next = match at {
+        .None => if down { 0 } else { return false },
+        .Some(i) => if down { i + 1 } else if i > 0 { i - 1 } else {
+            select_session(mut s, pid)
+            // Of two panels the helpers are in the right one; told by width, so that it holds
+            // before any rows are made.
+            set_scroll(mut s, if s.columns >= TWO_PANELS { 1 } else { 0 }, 0)
+            return true
+        },
+    }
+    if next >= x.helpers.len() { return false }
+    let id = x.helpers[next].id.clone()
+    s.cursor = .Helper { pid, id }
+    show_picked(mut s, pid)
+    true
+}
+
+/// The N key: the longest-waiting session, then the next one on each further press. From a
+/// session's page it opens the other one's page, so reading isn't interrupted.
+priv fn select_needy(mut s: State) {
+    let waiting = needy(s)
+    if waiting.is_empty() { return }
+    let on_list = s.page is .Sessions
+    let on_page = s.page is .Session { pid: _ } | .Helper { pid: _, id: _ }
+    let next = 0u64
+    if (on_list || on_page) && cursor_pid(s) is .Some(pid) {
+        for at in 0..waiting.len() { if waiting[at] == pid { next = (at + 1) % waiting.len() } }
+    }
+    if on_page { return open_session(mut s, waiting[next]) }
+    go_home(mut s)
+    select_session(mut s, waiting[next])
+}
+
+/// After new data: never leave the selection on something that has gone.
+priv fn settle_cursor(mut s: State) {
+    let sessions = sessions_of(s)
+    if sessions.is_empty() {
+        s.cursor = .Nothing
+        return
+    }
+    let fallback = sessions[std.num.min(s.spot, sessions.len() - 1)].pid
+    let pid = cursor_pid(s) ?? sessions[0].pid
+    let found = index_of(sessions, pid)
+    let kept_helper = if found is .Some(at) && s.cursor is .Helper { pid: _, id } { helper_index(sessions[at], id) is .Some(_) } else { false }
+    let .Some(at) = found else { return select_session(mut s, fallback) }
+    if kept_helper {
+        s.spot = at
+        return
+    }
+    select_session(mut s, pid)
+}

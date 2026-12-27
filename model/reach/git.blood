@@ -1,0 +1,82 @@
+/// PURPOSE  Rules for git, and for GitHub's `gh`.
+/// WHY      A few git commands throw work away for good; most are everyday.
+/// RULES    Commit messages and other quoted text are never read as commands.
+/// EFFECTS  none
+namespace lookout.model
+
+priv const GIT_LOOKS: [str; 12] = ["status", "log", "diff", "show", "blame", "ls-files", "rev-parse", "describe", "grep", "cat-file", "shortlog", "ls-tree"]
+
+priv fn git_rule(sh: Shell, all: [Word], mut f: Found) {
+    f.is_a(.Git)
+    let i = 0u64
+    let folder = "."
+    // Options before the verb.
+    while i < all.len() && all[i].text.starts_with("-") {
+        if all[i].text == "-C" && i + 1 < all.len() { folder = all[i + 1].text.clone() }
+        i += if all[i].text == "-C" || all[i].text == "-c" { 2 } else { 1 }
+    }
+    let s = spot_of(sh, Word { text: folder })
+    touch_zone(mut f, if s.zone == .ProjectRoot || s.zone == .Unknown { .Project } else { s.zone })
+    if i >= all.len() { return }
+    let verb: view str = all[i].text
+    let args: view [Word] = all[(i + 1)..all.len()]
+    if name_in(verb, GIT_LOOKS) { f.changes = false; return }
+    // A scratch copy in a temporary folder holds nothing that would be missed.
+    if s.zone == .Temp && name_in(verb, ["reset", "clean", "checkout", "restore"]) { return }
+    match verb {
+        "push" => push_rule(args, mut f),
+        "pull" | "fetch" | "clone" | "ls-remote" | "submodule" => f.touch(.Internet),
+        "reset" => { if has(args, "--hard") { f.danger("Throws away changes that weren't saved in git") } },
+        "clean" => {
+            if short(args, 'n') || has(args, "--dry-run") { f.changes = false }
+            else if short(args, 'f') || has(args, "--force") { f.danger("Deletes files that git isn't keeping track of") }
+        },
+        "checkout" | "restore" => {
+            if has(args, "--staged") && !has(args, "--worktree") { return }
+            if has(args, ".") || has(args, ":/") { f.danger("Throws away changes that weren't saved in git") }
+            else if verb == "restore" || has(args, "--") || short(args, 'f') { f.careful("Throws away changes to some files") }
+        },
+        "stash" => {
+            let what = first(args)
+            if what == "list" || what == "show" { f.changes = false }
+            if what == "drop" || what == "clear" { f.careful("Throws away changes that were set aside") }
+        },
+        "branch" => {
+            if short(args, 'D') { f.careful("Deletes a branch even if its work isn't kept elsewhere") }
+            else if operands(args).is_empty() { f.changes = false }
+        },
+        "filter-branch" | "filter-repo" => f.danger("Rewrites the project's history"),
+        "rm" => f.careful("Deletes files"),
+        _ => {},
+    }
+}
+
+priv fn push_rule(args: [Word], mut f: Found) {
+    f.touch(.Internet)
+    if has(args, "--dry-run") || short(args, 'n') { return }
+    let plus = false
+    for a in args { if a.text.starts_with("+") { plus = true } }
+    if has(args, "--force") || short(args, 'f') || has(args, "--mirror") || plus {
+        f.danger("Overwrites history on the server, which can lose other people's work")
+    } else if mentions(args, "--force-with-lease") {
+        f.careful("Replaces history on the server")
+    } else if has(args, "--delete") {
+        f.careful("Deletes a branch on the server")
+    } else {
+        f.careful("Sends your commits to the server")
+    }
+}
+
+priv fn gh_rule(args: [Word], mut f: Found) {
+    f.touch(.Internet)
+    let what = first(args)
+    let verb = second(args)
+    if name_in(verb, ["view", "list", "diff", "status", "checks", "watch"]) || what == "search" || what == "status" {
+        f.changes = false
+    } else if verb == "delete" {
+        f.danger("Deletes something on GitHub")
+    } else if name_in(verb, ["create", "merge", "close", "comment", "edit", "review"]) {
+        f.sends = true
+        f.careful("Posts or changes something online")
+    }
+}

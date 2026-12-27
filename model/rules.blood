@@ -1,0 +1,82 @@
+/// PURPOSE  Decide states, and phrase ages and counts.
+/// WHY      The judgement calls live here, away from file reading, so they can be tested.
+/// RULES    Silence is not proof of a fault: never say "stuck", "stalled" or "crashed".
+///          When unsure, use the weaker word.
+/// EFFECTS  none
+namespace lookout.model
+
+pub const QUIET_AFTER_S: u64 = 300
+
+pub fn session_state(status: str) -> SessionState {
+    if status == "busy" { return .Working }
+    if status == "waiting" { return .NeedsYou }
+    if status == "idle" { return .Resting }
+    .Unknown
+}
+
+/// A helper resumed after `mark` was written must be passed as `Unmarked`.
+pub fn helper_state(mark: HelperMark, ending: Ending, age_s: u64, session: SessionState) -> HelperState {
+    match mark {
+        .Finished => .Finished,
+        .Stopped => .Stopped,
+        .Unmarked => unmarked_state(ending, age_s, session),
+    }
+}
+
+/// With nothing written down, only the log's last record and its age are left to go on.
+priv fn unmarked_state(ending: Ending, age_s: u64, session: SessionState) -> HelperState {
+    if ending is .Interrupted { return .Stopped }
+    if age_s < QUIET_AFTER_S { return .Working }
+    if session is .Resting { .Ended } else { .Quiet }
+}
+
+/// "permission prompt" is the only value seen on a real session so far; others fall through.
+pub fn waiting_words(waiting_for: str) -> str {
+    if std.text.contains(waiting_for, "permission") { return "waiting for your OK" }
+    if std.text.contains(waiting_for, "input") || std.text.contains(waiting_for, "question") { return "has a question for you" }
+    "needs you"
+}
+
+pub fn state_words(s: Session) -> str {
+    match s.state {
+        .NeedsYou => waiting_words(s.waiting_for),
+        .Working => "working",
+        .Resting => "resting",
+        .Unknown => "status unknown",
+    }
+}
+
+pub fn age_words(seconds: u64) -> str {
+    if seconds < 60 { return "$seconds sec" }
+    if seconds < 3600 { return "${seconds / 60} min" }
+    if seconds < 86400 { return "${seconds / 3600} hr ${(seconds % 3600) / 60} min" }
+    if seconds < 172800 { return "1 day" }
+    "${seconds / 86400} days"
+}
+
+/// Future times happen (clock changes, odd logs); they count as age 0.
+pub fn seconds_between(earlier_ns: i64, later_ns: i64) -> u64 {
+    if later_ns <= earlier_ns { return 0 }
+    ((later_ns - earlier_ns) / 1000000000).to_u64()
+}
+
+pub fn count_words(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    if n < 1000000 { return "${n / 1000}.${(n % 1000) / 100}k" }
+    "${n / 1000000}.${(n % 1000000) / 100000}M"
+}
+
+/// The newest thing worth saying about a log.
+pub fn now_words(f: LogFacts, full: bool) -> str {
+    let n = f.steps.len()
+    if n == 0 { return "Nothing yet" }
+    if f.steps[n - 1].done { return "Thinking" }
+    step_words(f.steps[n - 1], full)
+}
+
+pub fn step_words(s: Step, full: bool) -> str { refused_words(if full { s.say.full.clone() } else { s.say.plain.clone() }, s.refusal) }
+
+pub fn last_words(f: LogFacts, full: bool) -> str {
+    let n = f.steps.len()
+    if n == 0 { "nothing yet" } else { step_words(f.steps[n - 1], full) }
+}

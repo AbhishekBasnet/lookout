@@ -1,0 +1,84 @@
+/// PURPOSE  Send each program to the rules for its family.
+/// WHY      One table says who judges what. An unknown program is taken to change things.
+/// EFFECTS  none
+/// TO ADD A PROGRAM  add its name to one family here and a rule in that family's file.
+///
+/// reach_file_rules: delete, move, copy, edit, permissions.   reach_git: git, gh.
+/// reach_code: shells, script languages, tests, builds.       reach_install: packages.
+/// reach_net: web and other computers.                        reach_system: the computer itself.
+/// reach_data: databases, containers, servers.
+namespace lookout.model
+
+/// Programs that only look. Their path arguments still say where they look.
+priv const LOOKS: [str; 61] = [
+    "ls", "cat", "head", "tail", "grep", "egrep", "fgrep", "rg", "wc", "diff", "cmp", "file", "stat", "du", "df",
+    "pwd", "which", "whereis", "whoami", "id", "uname", "date", "printenv", "ps", "pgrep", "top", "htop", "free",
+    "uptime", "tree", "less", "more", "jq", "cut", "tr", "uniq", "basename", "dirname", "realpath", "readlink",
+    "seq", "lsof", "netstat", "ss", "history", "man", "md5sum", "sha256sum", "nl", "column", "od", "xxd",
+    "hexdump", "strings", "awk", "lsblk", "lsusb", "lspci", "lsmod", "dmesg", "env",
+]
+
+/// Shell words that touch nothing outside the shell.
+priv const QUIET: [str; 24] = [
+    "echo", "printf", "true", "false", "test", "[", "[[", "sleep", "wait", "exit", "return", "set", "unset",
+    "local", "shift", "read", "for", "case", "esac", "fi", "done", "}", "type", "break",
+]
+
+priv fn judge_run(mut sh: Shell, run: Run, body: str, mut f: Found, depth: u64) {
+    let name: view str = run.name
+    if name == "cd" || name == "pushd" { change_folder(mut sh, run.args); return }
+    if name_in(name, QUIET) { return }
+    if only_asks(run) { return }
+    if name == "history" && (has(run.args, "-c") || has(run.args, "-d")) {
+        f.changes = true
+        f.touch(.YourFiles)
+        f.careful("Empties the record of past commands")
+        return
+    }
+    if name == "export" || name == "declare" || name == "readonly" {
+        let none = Cmd {}
+        for a in run.args { if is_assignment(a.text) { assign(mut sh, a, none) } }
+        return
+    }
+    if file_rule(sh, run, mut f) { return }
+    if name_in(name, LOOKS) {
+        looking(sh, run, mut f)
+        return
+    }
+    f.changes = true
+    if name == "git" { git_rule(sh, run.args, mut f); return }
+    if shell_rule(mut sh, run, body, mut f, depth) { return }
+    if code_rule(sh, run, body, mut f) { return }
+    if install_rule(run, mut f) { return }
+    if net_rule(sh, run, mut f, depth) { return }
+    if system_rule(sh, run, mut f) { return }
+    if data_rule(run, body, mut f) { return }
+    // A program of the project's own, or one there is no rule for.
+    f.touch(.Project)
+    if run.path.contains("/") {
+        let s = spot_of(sh, Word { text: run.path.clone() })
+        touch_zone(mut f, s.zone)
+        if run.path.ends_with(".sh") { f.is_a(.ShellScript) }
+        if run.path.ends_with(".py") { f.is_a(.PythonScript) }
+    }
+}
+
+/// `--help` and `--version` only print.
+priv fn only_asks(run: Run) -> bool {
+    run.args.len() <= 3 && (has(run.args, "--help") || has(run.args, "--version")) && !name_in(run.name, SHELLS)
+}
+
+priv fn looking(sh: Shell, run: Run, mut f: Found) {
+    let name: view str = run.name
+    let skip = name == "grep" || name == "egrep" || name == "fgrep" || name == "rg" || name == "jq" || name == "awk" || name == "tr"
+    for a in operands(run.args) {
+        // The first is what to search for, not where.
+        if skip {
+            skip = false
+            continue
+        }
+        look_at(mut f, spot_of(sh, a))
+    }
+    if name == "lsblk" || name == "lsusb" || name == "lspci" || name == "lsmod" || name == "dmesg" { f.touch(.Hardware) }
+    if name == "ps" || name == "pgrep" || name == "top" || name == "htop" || name == "lsof" { f.touch(.Programs) }
+}

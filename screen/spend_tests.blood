@@ -1,0 +1,48 @@
+namespace lookout.screen
+
+test "every card shows output tokens and cost, resting ones too, at every width" {
+    for (cols, rows) in [(80u16, 40u16), (100u16, 40u16), (160u16, 50u16)] {
+        let text = screen_at(started(usual()), cols, rows)
+        // Garden has two helpers, whose use is included.
+        assert shows(text, "2.0k output tokens · about $$3.57 in all")
+        assert std.text.count(text, "1.0k output tokens · about $$3.07 in all") == 2
+    }
+}
+
+test "the page shows input, output and both together with the cost" {
+    let s = started(usual())
+    open_session(mut s, 1)
+    for (cols, rows) in [(80u16, 70u16), (130u16, 50u16), (160u16, 50u16)] {
+        let text = screen_at(s, cols, rows)
+        for part in ["Tokens and cost", "1.2M tokens, 91% from the cache", "2.0k tokens", "1.2M tokens, about $$3.57", "$$0.50 of the total", "isn't your bill"] { assert shows(text, part) }
+    }
+}
+
+test "an unknown price is said, not hidden" {
+    let x = a_session(1, "Garden", .Resting, [])
+    x.facts.spend = lookout.model.Spend { input: 10, written: 2000, unpriced: 1 }
+    let s = started([x])
+    assert shows(screen_at(s, 80, 24), "2.0k output tokens · cost not known") && !shows(screen_at(s, 80, 24), "in all")
+    open_session(mut s, 1)
+    assert shows(screen_at(s, 80, 60), "doesn't know the price of every model")
+}
+
+test "a session that used nothing shows no tokens or cost" {
+    let x = a_session(1, "Garden", .Resting, [])
+    x.facts.spend = lookout.model.Spend {}
+    let s = started([x])
+    assert !shows(screen_at(s, 100, 40), "tokens") && !shows(screen_at(s, 100, 40), "$$")
+    open_session(mut s, 1)
+    assert !shows(screen_at(s, 100, 40), "Tokens and cost")
+}
+
+test "the longest figures fit the narrowest list whole" {
+    for unpriced in [0u64, 1] {
+        let x = a_session(1, "Garden", .Resting, [])
+        x.facts.spend = lookout.model.Spend { input: 999900000, written: 999900000, nanos: 9999990000000, unpriced }
+        let words = card_spend(x)
+        assert columns_of(words) <= CARD_ROOM && shows(words, "999.9M output tokens") && words.ends_with("$$9999.99 in all")
+        // 96 columns is where the list is narrowest beside the summary.
+        for (cols, rows) in [(80u16, 24u16), (96u16, 30u16), (100u16, 30u16), (160u16, 50u16)] { assert shows(screen_at(started([x.clone()]), cols, rows), words) }
+    }
+}

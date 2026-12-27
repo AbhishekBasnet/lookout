@@ -1,0 +1,32 @@
+/// PURPOSE  Programs a session started that are still running on the computer.
+/// WHY      A server left on in the background is easy to forget.
+/// RULES    Running long is not a fault, and Claude may have left it on on purpose.
+/// EFFECTS  none
+namespace lookout.screen
+
+priv fn memory_words(kb: u64) -> str {
+    if kb == 0 { return "" }
+    if kb < 1024 { return "$kb KB of memory" }
+    if kb < 1048576 { return "${kb / 1024} MB of memory" }
+    "${kb / 1048576}.${(kb % 1048576) * 10 / 1048576} GB of memory"
+}
+
+priv fn program_rows(p: lookout.model.Program, width: u64) -> Vec<Line> {
+    let head: Vec<Span> = [strong(shorten_name(p.name, width / 2 + 8), text_ink())]
+    let out: Vec<Line> = [line(spread(head, [span("on for ${lookout.model.age_words(p.age_s)}", faint_ink())], width))]
+    let facts: Vec<str> = []
+    for port in p.ports { facts.push("localhost:$port") }
+    let memory = memory_words(p.memory_kb)
+    if !memory.is_empty() { facts.push(memory) }
+    if !facts.is_empty() { append(mut out, set_in(std.text.join(facts, " · "), soft_ink(), 2, 2, width)) }
+    out
+}
+
+priv fn programs_section(x: lookout.model.Session, width: u64) -> Vec<Line> {
+    if x.programs.is_empty() { return [] }
+    let out: Vec<Line> = [section("Open on your computer now", "${x.programs.len()}", width)]
+    for p in x.programs { append(mut out, program_rows(p, width)) }
+    append(mut out, wrapped("Claude may have left these on. An address opens in your web browser.", faint_ink(), 0, width))
+    out.push(blank())
+    out
+}

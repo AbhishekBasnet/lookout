@@ -1,0 +1,130 @@
+/// PURPOSE  List the files and folders a tool call names, and what it does to them.
+/// WHY      Lets a person see everything an agent opened or changed. Pure, so it is testable.
+/// RULES    Only what is written in the call. When unsure whether a word is a file, leave it
+///          out rather than invent one. Each path once per call, with the strongest touch.
+/// EFFECTS  none
+/// WHERE THE RULES ARE  places/shell.blood walks a command, places/args.blood reads arguments.
+namespace lookout.model
+
+priv const MAX_PATH: u64 = 512
+priv const MAX_PLACES: u64 = 2000
+
+/// The places found so far, and where each is in the list.
+pub struct Seen { list: Vec<Place> = [], at: Map<str, u64> }
+
+priv fn touch_rank(t: Touch) -> u64 {
+    match t { .Looked => 0, .Changed => 1, .Deleted => 2 }
+}
+
+pub fn Seen.add(mut s: Seen, path: str, touch: Touch, is_folder: bool) {
+    let old = s.at.lookup(path.clone())
+    if old is .Some(i) {
+        if touch_rank(touch) > touch_rank(s.list[i].touch) { s.list[i].touch = touch }
+        s.list[i].is_folder = s.list[i].is_folder || is_folder
+        return
+    }
+    if s.list.len() >= MAX_PLACES { return }
+    s.at.insert(path.clone(), s.list.len())
+    s.list.push(Place { path: path.clone(), touch, is_folder })
+}
+
+/// Stands for `~` while paths are worked out, so it is written back as `~`.
+priv const HOME_MARK: str = "/~"
+
+priv fn places_shell_in(folder: str) -> Shell {
+    let sh = shell_in(folder)
+    sh.home = HOME_MARK
+    sh
+}
+
+priv fn has_control(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) < 32 || text.byte(i) == 127 { return true } }
+    false
+}
+
+/// The full path a word names, or "" if it can't be worked out or is no file.
+/// `wild` cuts it back to the folder above the first `*` or `?`.
+priv fn full_path(sh: Shell, raw: str, wild: bool) -> str {
+    if raw.is_empty() || raw.len() > MAX_PATH || raw.contains("://") || has_control(raw) { return "" }
+    let text = expand(sh, raw)
+    if text.contains("$$") || text.len() > MAX_PATH || text == "-" { return "" }
+    let full = text.clone()
+    if text == "~" || text.starts_with("~/") {
+        full = "$HOME_MARK${text[1..text.len()]}"
+    } else if text.starts_with("~") {
+        return ""
+    } else if !text.starts_with("/") {
+        if sh.lost { return "" }
+        if !sh.cwd.is_empty() { full = "${sh.cwd}/$text" }
+    }
+    let parts = segments(full)
+    if wild {
+        let keep = 0u64
+        while keep < parts.len() && !(parts[keep].contains("*") || parts[keep].contains("?") || parts[keep].contains("[")) { keep += 1 }
+        while parts.len() > keep { let _ = parts.pop() ?? "" }
+    }
+    let out = joined(parts)
+    if !full.starts_with("/") {
+        // No folder is known, so the path stays as short as it was written.
+        return if parts.is_empty() { "" } else { out[1..out.len()].clone() }
+    }
+    if out == HOME_MARK || out.starts_with("/~/") { return out[1..out.len()].clone() }
+    if out == "/dev/null" || out.starts_with("/dev/std") || out.starts_with("/dev/fd") || out == "/dev/tty" { return "" }
+    out
+}
+
+/// Whether the word can only be a folder.
+priv fn says_folder(raw: str) -> bool {
+    raw.ends_with("/") || raw == "." || raw == ".." || raw == "~" || raw.ends_with("/..") || raw.ends_with("/.")
+}
+
+priv fn name_place(sh: Shell, mut seen: Seen, w: Word, touch: Touch, folder: bool) {
+    // `{a,b}` stands for several names, `{}` for one that `find` or `xargs` fills in.
+    if w.text.contains("{}") || w.text.contains("{") && w.text.contains(",") { return }
+    // A word ending in a comma or colon is prose, left over from a broken command.
+    if w.text.ends_with(",") || w.text.ends_with(":") { return }
+    let path = full_path(sh, w.text, w.glob)
+    if path.is_empty() { return }
+    // Only some of a folder's files go, so the folder itself is changed, not deleted.
+    let done = if w.glob && touch == .Deleted { Touch.Changed } else { touch }
+    seen.add(path, done, folder || w.glob || says_folder(w.text))
+}
+
+/// `folder` is where the call ran; relative paths are worked out from it.
+priv fn places_of(tool: str, input: ToolInput, folder: str) -> Vec<Place> {
+    if runs_shell(tool, input) {
+        let cmds = split_shell(input.command)
+        return shell_places(cmds, folder)
+    }
+    let seen = Seen { at: Map.new() }
+    let sh = places_shell_in(folder)
+    if tool == "Read" || tool == "NotebookRead" {
+        name_place(sh, mut seen, Word { text: input.file_path.clone() }, .Looked, false)
+    } else if tool == "Edit" || tool == "Write" || tool == "NotebookEdit" || tool == "MultiEdit" {
+        name_place(sh, mut seen, Word { text: input.file_path.clone() }, .Changed, false)
+    } else if tool == "Grep" || tool == "Glob" || tool == "LS" {
+        search_place(sh, mut seen, input)
+    }
+    let out = std.mem.replace(mut seen.list, [])
+    out
+}
+
+priv fn shell_places(cmds: [Cmd], folder: str) -> Vec<Place> {
+    let seen = Seen { at: Map.new() }
+    let sh = places_shell_in(folder)
+    walk_cmds(mut sh, cmds, mut seen, 0)
+    let out = std.mem.replace(mut seen.list, [])
+    out
+}
+
+/// A search names the folder it looks in, or a single file.
+priv fn search_place(sh: Shell, mut seen: Seen, input: ToolInput) {
+    let named = if input.path.is_empty() { input.file_path.clone() } else { input.path.clone() }
+    if named.is_empty() {
+        name_place(sh, mut seen, Word { text: "." }, .Looked, true)
+        return
+    }
+    // A name with no dot in it is taken to be a folder.
+    let folder = !base_name(named).contains(".")
+    name_place(sh, mut seen, Word { text: named }, .Looked, folder)
+}

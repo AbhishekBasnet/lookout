@@ -1,0 +1,71 @@
+/// PURPOSE  Made-up sessions and a tiny driver shared by the screen tests.
+/// WHY      Each test file stays about behaviour, not setup.
+/// EFFECTS  none
+namespace lookout.screen
+
+priv const NOW_NS: i64 = 1000000000000000
+
+priv fn a_step(said: str, ago_s: i64, done: bool) -> lookout.model.Step {
+    lookout.model.Step { call_id: said.clone(), at_ns: NOW_NS - ago_s * 1000000000, say: lookout.model.Phrase { plain: said.clone(), full: "$said [full]" }, done }
+}
+
+/// A finished call. `layers`, `risk` and `why` say what it reached.
+priv fn a_deed(id: str, ago_s: i64, kind: str, said: str, move layers: Vec<lookout.model.Layer>, changes: bool, risk: lookout.model.Risk, why: str) -> lookout.model.Deed {
+    lookout.model.Deed {
+        call_id: id.clone(), at_ns: NOW_NS - ago_s * 1000000000, say: lookout.model.Phrase { plain: said.clone(), full: "$said [full]" },
+        reach: lookout.model.Reach { kind: kind.clone(), layers, changes, risk, why: why.clone() }, done: true,
+    }
+}
+
+priv fn a_visit(path: str, touch: lookout.model.Touch, ago_s: i64) -> lookout.model.Visit {
+    lookout.model.Visit { path: path.clone(), touch, is_folder: false, times: 1, at_ns: NOW_NS - ago_s * 1000000000 }
+}
+
+priv fn a_helper(id: str, job: str, state: lookout.model.HelperState, said: str, done: bool) -> lookout.model.Helper {
+    lookout.model.Helper { id: id.clone(), kind: "", job: job.clone(), state, age_s: 360, facts: lookout.model.LogFacts { steps: [a_step(said, 360, done)], spend: lookout.model.Spend { input: 20000, reread: 15000, written: 500, nanos: 250000000 } } }
+}
+
+priv fn a_session(pid: u64, name: str, state: lookout.model.SessionState, move helpers: Vec<lookout.model.Helper>) -> lookout.model.Session {
+    lookout.model.Session {
+        pid, proc_start: "1", id: "s$pid", name: name.clone(), folder: "~/work/$name", state,
+        waiting_for: if state is .NeedsYou { "permission prompt" } else { "" }, state_age_s: 180, pane: "%$pid",
+        has_browser: false, log_found: true,
+        facts: lookout.model.LogFacts { steps: [a_step("Reading notes.md", 30, false)], spend: lookout.model.Spend { input: 1200000, reread: 1100000, written: 1000, nanos: 3070000000 } },
+        helpers, pulse: [0, 1, 2, 3, 4, 5, 4, 3, 2, 1], warnings: [],
+    }
+}
+
+priv fn a_snapshot(move sessions: Vec<lookout.model.Session>) -> lookout.model.Snapshot {
+    lookout.model.Snapshot { taken_ns: NOW_NS, sessions, problem: "" }
+}
+
+/// Garden (working, two helpers), Shop (needs you) and Blog (resting).
+priv fn usual() -> Vec<lookout.model.Session> {
+    [
+        a_session(1, "Garden", .Working, [a_helper("h1", "Find slow pages", .Working, "Reading gallery.ts", false), a_helper("h2", "Compare libraries", .Quiet, "Searching the web", false)]),
+        a_session(2, "Shop", .NeedsYou, []),
+        a_session(3, "Blog", .Resting, []),
+    ]
+}
+
+priv fn started(move sessions: Vec<lookout.model.Session>) -> State {
+    let s = State.new("%99")
+    update(mut s, .Looked(a_snapshot(move sessions)))
+    s
+}
+
+priv fn key(mut s: State, code: u32) -> bool { on_key(mut s, terminal.Event.Key { code, mods: 0, kind: terminal.KEY_PRESS }) }
+
+priv fn screen_at(s: State, cols: u16, rows: u16) -> str {
+    let app = tui.TestApp.new<lookout.model.Msg>(cols, rows)
+    app.draw { mut v => draw(s, mut v) }
+    app.text()
+}
+
+/// True when the row holding `part` has the bar that marks the selection. The row must be drawn.
+priv fn chosen_row(s: State, cols: u16, rows: u16, part: str) -> bool {
+    for row in screen_at(s, cols, rows).split("\n") { if shows(row, "▌") && shows(row, part) { return true } }
+    false
+}
+
+priv fn shows(text: str, part: str) -> bool { std.text.contains(text, part) }

@@ -1,0 +1,80 @@
+/// PURPOSE  The row between the page and the key hints: one sentence about what just happened.
+/// WHY      Every page can have something to say, and it always appears in the same place.
+/// RULES    What the user just did comes first; the browser warning is shown only otherwise.
+/// EFFECTS  none
+namespace lookout.screen
+
+priv fn notice_words(s: State) -> (str, tui.Color) {
+    if s.jump is .Pending { pid } {
+        return ("Going to ${session_name(s, pid)}…", press_ink())
+    }
+    if s.warming is .Some(pid) {
+        return ("Asking Claude in ${session_name(s, pid)} to reply once…", press_ink())
+    }
+    match s.notice {
+        .Nothing => if warning_count(sessions_of(s)) > 0 && !(s.page is .Browser) {
+            ("▲ Claude may be using one browser tab for two things at once. Press B to look.", trouble_ink())
+        } else {
+            ("", faint_ink())
+        },
+        .Note { text } => (match s.privacy {
+            .Open => text.clone(),
+            .Hidden => "I couldn't switch to that session.",
+        }, trouble_ink()),
+        .NotInTmux { pid } => ("Lookout isn't inside tmux, so go yourself: find ${session_name(s, pid)}.", needs_ink()),
+        .NoPane { pid } => ("${session_name(s, pid)} isn't in tmux. Look for its own window.", needs_ink()),
+        .HelperGone => ("That helper is no longer listed.", faint_ink()),
+        .AskWarm { pid } => ask_warm_words(s, pid),
+        .NoWarm { pid, why } => (no_warm_words(s, pid, why), soft_ink()),
+        .WarmSent { pid } => ("Sent one short message to ${session_name(s, pid)}. The time starts again when Claude replies.", soft_ink()),
+        .WarmRefused { text } => (match s.privacy {
+            .Open => text.clone(),
+            .Hidden => hidden_refusal(text),
+        }, trouble_ink()),
+    }
+}
+
+/// The question before the second press. It says the cost, so that yes means something.
+priv fn ask_warm_words(s: State, pid: u64) -> (str, tui.Color) {
+    let .Some(x) = find_session(s, pid) else { return ("That session has closed.", faint_ink()) }
+    let cost = lookout.model.keep_warm_cost(x)
+    let uses = if cost == "not known" { "I don't know what it uses." } else { "It uses $cost." }
+    ("Send Claude in ${session_name(s, pid)} one short message to keep it warm? $uses Press W again to send, Esc to cancel.", press_ink())
+}
+
+priv fn no_warm_words(s: State, pid: u64, why: lookout.model.WarmOffer) -> str {
+    let name = session_name(s, pid)
+    match why {
+        .Paused => "$name is paused by your usage limit, so a message can't keep it warm now.",
+        .HelpersBusy => "$name is waiting for its helpers and carries on by itself, so there is no need.",
+        .NotResting => "Claude isn't resting in $name, so there is no need to keep it warm now.",
+        .NotWarm => "$name isn't warm, so there is nothing to keep. Your next message makes it warm again.",
+        .NoPane => "$name isn't in tmux, so I can't type there. Any short message you send there does the same.",
+        .Ready => "",
+    }
+}
+
+/// The action's sentence may name things, so with names hidden only say whether it went. Only
+/// its two endings promise that nothing was typed.
+priv fn hidden_refusal(text: str) -> str {
+    if text.ends_with("so I sent nothing.") || text.ends_with("left it as it is.") {
+        "I sent nothing to that session."
+    } else {
+        "I couldn't tell whether it was sent. Please look at that session."
+    }
+}
+
+priv fn session_name(s: State, pid: u64) -> str {
+    if find_session(s, pid) is .Some(x) { shorten_name(x.name, 24) } else { "that session" }
+}
+
+/// Long sentences wrap; an empty notice still keeps its row, so the page does not jump.
+priv fn notice_rows(s: State, width: u64) -> Vec<Line> {
+    let (words, ink) = notice_words(s)
+    let rows = wrapped(words, ink, 1, width - 1)
+    if rows.is_empty() { [blank()] } else { rows }
+}
+
+priv fn paint_notice(mut v: tui.View<lookout.model.Msg>, s: State, width: u64) {
+    for row in notice_rows(s, width) { paint_line(mut v, row, width, background()) }
+}

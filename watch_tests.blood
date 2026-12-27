@@ -1,0 +1,10 @@
+namespace lookout
+
+test "the loading screen waits out what is left of its second" {
+    let start = 5000000000u64
+    assert still_to_wait(start, start) == SHOW_LOADING_NS
+    assert still_to_wait(start, start + SHOW_LOADING_NS / 2) == SHOW_LOADING_NS / 2
+    assert still_to_wait(start, start + SHOW_LOADING_NS) == 0
+    assert still_to_wait(start, start + 3 * SHOW_LOADING_NS) == 0
+    assert still_to_wait(start, start - 1) == 0
+}

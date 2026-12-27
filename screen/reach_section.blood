@@ -1,0 +1,149 @@
+/// PURPOSE  Which parts of the computer a session and its helpers reached, and their newest calls.
+/// WHY      Answers "what is it touching?" without anyone having to read a command.
+/// RULES    Judged from what the log says was asked for. A call that was stopped reached nothing.
+///          "not seen" speaks only of what was read, so say what can't be seen.
+/// EFFECTS  none
+namespace lookout.screen
+
+priv const MOST_RECENT: u64 = 8
+
+priv fn layer_words(l: lookout.model.Layer) -> str {
+    match l {
+        .Project => "Project files",
+        .YourFiles => "Your other files",
+        .Internet => "Internet",
+        .Programs => "Running programs",
+        .Software => "Installed software",
+        .System => "System settings",
+        .Admin => "Administrator rights",
+        .Hardware => "Disks and devices",
+    }
+}
+
+/// From the everyday down to the deepest.
+priv fn all_layers() -> Vec<lookout.model.Layer> {
+    [.Project, .YourFiles, .Internet, .Programs, .Software, .System, .Admin, .Hardware]
+}
+
+/// What became of one layer over all the calls.
+priv struct Reached { seen: bool = false, changed: bool = false, maybe: bool = false, tried: bool = false, running: bool = false, at_ns: i64 = 0, who: Vec<str> = [] }
+
+/// A call that changes something and reaches several layers doesn't say which one it changed,
+/// so it only counts as "maybe", unless the files prove a change there.
+priv fn reached(calls: Vec<Call>, layer: lookout.model.Layer, proven: bool) -> Reached {
+    let out = Reached {}
+    // Newest first, so the first one found gives the time.
+    for c in calls {
+        if !happened(c.outcome) || !c.deed.reach.layers.contains(layer) { continue }
+        if !out.seen { out.at_ns = c.deed.at_ns }
+        out.seen = true
+        if c.outcome is .Running { out.running = true }
+        if c.deed.reach.changes {
+            if c.deed.reach.layers.len() > 1 { out.maybe = true }
+            else if c.outcome is .Failed { out.tried = true }
+            else { out.changed = true }
+        }
+        if !out.who.contains(c.who) { out.who.push(c.who.clone()) }
+    }
+    if proven && out.seen { out.changed = true }
+    out
+}
+
+priv fn who_words(who: Vec<str>) -> str {
+    if who.is_empty() { return "" }
+    if who.len() == 1 { return who[0].clone() }
+    "${who[0]} +${who.len() - 1}"
+}
+
+priv fn padded(text: str, width: u64) -> str {
+    let cut = shorten_name(text, width)
+    "$cut${spaces(width - std.num.min(width, columns_of(cut)))}"
+}
+
+/// Below this much room for a name, who goes on a row of its own.
+priv const LEAST_WHO: u64 = 14
+/// Glyph, layer, what was done, and the longest time.
+priv const LAYER_COLUMNS: u64 = 52
+
+priv fn layer_rows(s: State, layer: lookout.model.Layer, r: Reached, width: u64) -> Vec<Line> {
+    let name = layer_words(layer)
+    if !r.seen { return [line(clip([span("· ", edge_ink()), span(padded(name, 22), faint_ink()), span("not seen", faint_ink())], width))] }
+    let (glyph, word, ink) = if r.changed {
+        ("■", "changed", text_ink())
+    } else if r.maybe {
+        ("▣", "maybe changed", soft_ink())
+    } else if r.tried {
+        ("□", "tried to change", soft_ink())
+    } else {
+        ("□", "looked only", faint_ink())
+    }
+    let mark = if r.changed { strong("$glyph ", ink) } else { span("$glyph ", ink) }
+    let said = if r.changed { strong(padded(word, 16), ink) } else { span(padded(word, 16), ink) }
+    let left: Vec<Span> = [mark, span(padded(name, 22), text_ink()), said]
+    let when = if r.running { "now" } else { ago(lookout.model.seconds_between(r.at_ns, now_of(s))) }
+    let room = width - std.num.min(width, LAYER_COLUMNS)
+    let beside = room >= LEAST_WHO
+    // Shortened in the middle, so that a "+2" at the end stays.
+    if beside { left.push(span(shorten_name(who_words(r.who), room), soft_ink())) }
+    let out: Vec<Line> = [line(spread(left, [span(when, faint_ink())], width))]
+    if !beside { append(mut out, set_in(who_words(r.who), soft_ink(), 4, 1, width)) }
+    out
+}
+
+priv fn layer_section(s: State, pid: u64, calls: Vec<Call>, width: u64) -> Vec<Line> {
+    let out: Vec<Line> = [section("What it reaches", "everyday to deepest", width)]
+    for layer in all_layers() {
+        let proven = if s.proven.get_view(pid) is .Some(found) { found.contains(layer) } else { false }
+        append(mut out, layer_rows(s, layer, reached(calls, layer, proven), width))
+    }
+    out.push(blank())
+    out
+}
+
+priv fn call_rows(s: State, c: Call, width: u64) -> Vec<Line> {
+    let age = age_of(s, c.deed)
+    let (glyph, note, ink) = match c.outcome {
+        .Ran => ("·", "", faint_ink()),
+        .Running => (working_glyph(s.beat), "running for ${lookout.model.age_words(age)}", working_ink()),
+        .Waiting => ("◆", "waiting for your OK", needs_ink()),
+        .NoResult => ("◌", "no result seen", faint_ink()),
+        .Failed => ("✕", "reported an error", text_ink()),
+        .Refused => ("−", "You didn't let it", soft_ink()),
+        .Blocked => ("−", "blocked by a rule", soft_ink()),
+    }
+    let right: Vec<Span> = if c.outcome is .Running { [span(note, ink)] } else {
+        let when: Vec<Span> = if note.is_empty() { [] } else { [span("$note · ", ink)] }
+        when.push(span(ago(age), faint_ink()))
+        when
+    }
+    let kind = if c.deed.reach.kind.is_empty() { "A tool" } else { c.deed.reach.kind.clone() }
+    let left: Vec<Span> = [strong("$glyph ", ink), strong(kind, text_ink()), span("  ${c.who}", soft_ink())]
+    let out: Vec<Line> = [line(spread(left, right, width))]
+    append(mut out, set_in(said_of(s, c.deed), faint_ink(), 2, if is_technical(s) { 3 } else { 1 }, width))
+    out
+}
+
+/// Those still running first, then the newest.
+priv fn recent_section(s: State, calls: Vec<Call>, width: u64) -> Vec<Line> {
+    let out: Vec<Line> = [section("Running now and recently", "", width)]
+    let shown = 0u64
+    for running in [true, false] {
+        for c in calls {
+            if shown >= MOST_RECENT { break }
+            if (c.outcome is .Running) != running { continue }
+            append(mut out, call_rows(s, c, width))
+            shown += 1
+        }
+    }
+    out.push(blank())
+    out
+}
+
+priv fn reach_section(s: State, x: lookout.model.Session, calls: Vec<Call>, width: u64) -> Vec<Line> {
+    if !x.log_found || calls.is_empty() { return [] }
+    let out = layer_section(s, x.pid, calls, width)
+    append(mut out, recent_section(s, calls, width))
+    append(mut out, wrapped("Judged from the commands Claude's log shows. Lookout can't see inside scripts.", faint_ink(), 0, width))
+    out.push(blank())
+    out
+}

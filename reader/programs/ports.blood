@@ -1,0 +1,69 @@
+/// PURPOSE  Find the ports a program accepts connections on.
+/// WHY      "A web server was left on" is only useful with its port. Linux lists sockets in
+///          /proc/net, and /proc/<pid>/fdinfo says which of them a program holds. Sockets in
+///          another network namespace (a sandbox) are not matched.
+/// EFFECTS  std.sys.Fs (reads /proc only)
+namespace lookout.reader
+
+priv const MOST_FILES: u64 = 256
+
+/// The port of each listening socket in a /proc/net/tcp or tcp6 table, by socket number.
+priv fn add_listening(table: str, mut out: std.Map<u64, u64>) {
+    for line in table.lines() {
+        // State 0A is "listening"; skip the rest before splitting.
+        if !line.contains(" 0A ") { continue }
+        let words: Vec<str> = []
+        for w in line.split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+        if words.len() < 10 || words[3] != "0A" { continue }
+        let address = words[1].split(":")
+        if address.len() != 2 { continue }
+        let port = hex(address[1])
+        if port == 0 { continue }
+        let socket = std.num.parse_u64(words[9]) ?? 0
+        // 0 is what "not known" looks like.
+        if socket != 0 { out.insert(socket, port) }
+    }
+}
+
+/// A port as /proc/net writes it, "1F90"; 0 when it is not one.
+priv fn hex(text: str) -> u64 {
+    if text.is_empty() || text.len() > 4 { return 0 }
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i).to_u64()
+        let digit: u64 = if c >= 48 && c <= 57 { c - 48 } else if c >= 65 && c <= 70 { c - 55 } else if c >= 97 && c <= 102 { c - 87 } else { return 0 }
+        n = n * 16 + digit
+    }
+    n
+}
+
+priv fn listening_sockets() -> std.Map<u64, u64> needs { std.sys.Fs } {
+    let out = std.Map.new<u64, u64>()
+    add_listening(proc_text("/proc/net/tcp"), mut out)
+    add_listening(proc_text("/proc/net/tcp6"), mut out)
+    out
+}
+
+/// The file number in the "ino:\t1234" line of /proc/<pid>/fdinfo/<fd>; for a socket, the
+/// same number /proc/net uses.
+priv fn file_number(info: str) -> u64 {
+    for line in info.lines() {
+        if line.starts_with("ino:") { return std.num.parse_u64(std.text.replace(line, "ino:", "").trim()) ?? 0 }
+    }
+    0
+}
+
+/// Lowest first, each once (a server often listens on both IPv4 and IPv6).
+priv fn ports_of(pid: u64, listening: std.Map<u64, u64>) -> Vec<u64> needs { std.sys.Fs } {
+    if listening.len() == 0 { return [] }
+    let files = names_in("/proc/$pid/fdinfo")
+    let ports: Vec<u64> = []
+    for i in 0..std.num.min(files.len(), MOST_FILES) {
+        let fd = files[i].clone()
+        if listening.lookup(file_number(proc_text("/proc/$pid/fdinfo/$fd"))) is .Some(port) {
+            if !ports.contains(port) { ports.push(port) }
+        }
+    }
+    ports.sort()
+    ports
+}

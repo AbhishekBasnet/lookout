@@ -1,0 +1,74 @@
+/// PURPOSE  Rules for databases, containers and rented servers.
+/// WHY      What they delete is not in the project folder, and often has no other copy.
+/// RULES    SQL is read only when it is handed to a database program.
+/// EFFECTS  none
+namespace lookout.model
+
+priv const DATABASES: [str; 7] = ["psql", "mysql", "mariadb", "sqlite3", "mongo", "mongosh", "redis-cli"]
+priv const DROPS: [str; 7] = ["drop database", "drop table", "drop schema", "truncate table", "dropdatabase", "flushall", "flushdb"]
+priv const DROPPED: str = "Deletes a database or a whole table"
+
+priv fn drops(text: str) -> bool {
+    let t = lower(text)
+    for d in DROPS { if t.contains(d) { return true } }
+    false
+}
+
+priv fn data_rule(run: Run, body: str, mut f: Found) -> bool {
+    let name: view str = run.name
+    let args: view [Word] = run.args.view_of()
+    let verb = first(args)
+    if name_in(name, DATABASES) {
+        f.touch(.Programs)
+        if drops(body) { f.danger(DROPPED) }
+        for a in args { if drops(a.text) { f.danger(DROPPED) } }
+    } else if name == "dropdb" {
+        f.touch(.Programs)
+        f.danger(DROPPED)
+    } else if name == "rails" || name == "rake" || name == "prisma" {
+        f.touch(.Project)
+        if mentions(args, "db:drop") || mentions(args, "db:reset") || verb == "migrate" && has(args, "reset") { f.danger(DROPPED) }
+    } else if name == "docker" || name == "podman" || name == "docker-compose" {
+        container_rule(run, mut f)
+    } else if name == "kubectl" || name == "helm" {
+        f.touch(.Internet)
+        let looks = name_in(verb, ["get", "describe", "logs", "list", "status", "version", "kustomize", "diff", "explain", "api-resources", "template", "lint", "show", "search", "history", "help", "completion"])
+        // With no verb, or one only known when it runs, there is nothing to say.
+        if looks || verb.is_empty() || verb.starts_with("$$") || mentions(args, "--dry-run") { f.changes = false }
+        else if verb == "delete" && (mentions(args, "namespace") || has(args, "--all")) { f.danger("Removes a whole group of running services") }
+        else { f.careful("Changes services running on servers") }
+    } else if name == "terraform" || name == "tofu" || name == "pulumi" {
+        f.touch(.Internet)
+        if verb == "destroy" { f.danger("Takes down servers and what is stored on them") }
+        else if verb == "apply" || verb == "up" { f.careful("Changes servers you may be paying for") }
+    } else if name == "aws" || name == "gcloud" || name == "az" {
+        f.touch(.Internet)
+        f.sends = true
+        if has(args, "rm") && has(args, "--recursive") || mentions(args, "delete-") || has(args, "delete") { f.danger("Deletes things stored online") }
+        else if has(args, "cp") || has(args, "sync") { f.careful("Copies files to or from online storage") }
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn container_rule(run: Run, mut f: Found) {
+    f.is_a(.Container)
+    f.touch(.Programs)
+    let args: view [Word] = run.args.view_of()
+    let verb = first(args)
+    if verb == "compose" || verb == "container" || verb == "image" { verb = second(args) }
+    if name_in(verb, ["ps", "images", "logs", "inspect", "ls", "version", "info", "stats"]) { f.changes = false; return }
+    if verb == "pull" || verb == "push" || verb == "build" || verb == "run" { f.touch(.Internet) }
+    if has(args, "prune") || verb == "volume" && has(args, "rm") {
+        f.careful("Deletes stored container data")
+    } else if verb == "down" && (has(args, "-v") || has(args, "--volumes")) {
+        f.careful("Deletes stored container data")
+    } else if name_in(verb, ["rm", "rmi", "stop", "kill", "down"]) {
+        f.careful("Stops or removes containers")
+    }
+    if verb == "run" || verb == "create" {
+        if has(args, "/:/host") || has(args, "/:/mnt") || mentions(args, "/var/run/docker.sock") { f.danger("Gives a container control of the whole computer") }
+        if has(args, "--privileged") { f.careful("Gives a container extra control of the computer") }
+    }
+}

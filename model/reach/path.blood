@@ -1,0 +1,136 @@
+/// PURPOSE  Fill in the variables of a path and judge where it ends up.
+/// WHY      `rm -rf "$$dir"` is harmless if `dir` was just made by mktemp, and not otherwise.
+/// RULES    Only values seen in the same command line are used.
+///          A path that can't be worked out is `Unknown`, never guessed to be safe.
+/// EFFECTS  none
+namespace lookout.model
+
+priv const MADE_TEMP: str = "/tmp/made-by-the-command"
+
+pub fn Shell.value(sh: Shell, name: str) -> Option<str> {
+    for v in sh.vars { if v.name == name { return .Some(v.value.clone()) } }
+    if name == "HOME" { return .Some(sh.home.clone()) }
+    if name == "PWD" && !sh.lost { return .Some(sh.cwd.clone()) }
+    if name == "TMPDIR" { return .Some("/tmp") }
+    .None
+}
+
+pub fn Shell.set(mut sh: Shell, name: str, value: str) {
+    for i in 0..sh.vars.len() {
+        if sh.vars[i].name == name {
+            sh.vars[i].value = value.clone()
+            return
+        }
+    }
+    if sh.vars.len() < 64 { sh.vars.push(Var { name: name.clone(), value: value.clone() }) }
+}
+
+pub fn Shell.fetch(mut sh: Shell, path: str) {
+    if sh.fetched.len() < 32 && !path.is_empty() && path != "-" { sh.fetched.push(path.clone()) }
+}
+
+/// Whether what `run` starts is a file that was just downloaded.
+priv fn runs_fetched(sh: Shell, run: Run) -> bool {
+    if sh.fetched.is_empty() { return false }
+    let shell = name_in(run.name, SHELLS) || run.name == "source" || run.name == "."
+    let file = if shell || language(run.name).is_some() { script_file(run.args, shell) } else { run.path.clone() }
+    for f in sh.fetched { if same_file(f, file) { return true } }
+    false
+}
+
+priv fn same_file(a: str, b: str) -> bool {
+    let x: view str = if a.starts_with("./") { a[2..a.len()] } else { a[0..a.len()] }
+    let y: view str = if b.starts_with("./") { b[2..b.len()] } else { b[0..b.len()] }
+    x == y
+}
+
+/// A copy for a command run inside another: what it changes stays inside.
+pub fn Shell.inner(sh: Shell) -> Shell {
+    let out = Shell { folder: sh.folder.clone(), project: sh.project.clone(), home: sh.home.clone(), cwd: sh.cwd.clone(), lost: sh.lost }
+    for v in sh.vars { out.vars.push(Var { name: v.name.clone(), value: v.value.clone() }) }
+    out
+}
+
+/// Remembers the shell before a `(`, for `leave` to bring back.
+priv fn enter(sh: Shell, mut saved: Vec<Shell>, times: u64) {
+    for _ in 0..times { if saved.len() < 32 { saved.push(sh.inner()) } }
+}
+
+/// What a `( … )` changed is forgotten when it closes.
+priv fn leave(mut sh: Shell, mut saved: Vec<Shell>, times: u64) {
+    for _ in 0..times {
+        if saved.is_empty() { return }
+        let was = saved.len() - 1
+        sh.cwd = saved[was].cwd.clone()
+        sh.lost = saved[was].lost
+        sh.vars = saved[was].inner().vars.clone()
+        let _ = saved.pop() ?? shell_in("")
+    }
+}
+
+priv fn is_name_byte(c: u8) -> bool {
+    c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+}
+
+/// Puts known values in place of `$$name` and `$${name}`. Unknown ones stay as they are.
+priv fn expand(sh: Shell, text: str) -> str {
+    if !text.contains("$$") || text.len() > 4096 { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) != '$' {
+            out.push_byte(text.byte(i))
+            i += 1
+            continue
+        }
+        let brace = at_byte(text, i + 1) == '{'
+        let start = if brace { i + 2 } else { i + 1 }
+        let end = start
+        while end < text.len() && is_name_byte(text.byte(end)) { end += 1 }
+        let next = if brace && at_byte(text, end) == '}' { end + 1 } else { end }
+        let name = std.bytes.Bytes.new()
+        for k in start..end { name.push_byte(text.byte(k)) }
+        let value = sh.value(text_of(name)) ?? "$$"
+        if value != "$$" && out.len() + value.len() < 8192 && (!brace || next > end) {
+            out.push_str(value)
+            i = next
+        } else {
+            out.push_byte('$')
+            i += 1
+        }
+    }
+    text_of(out)
+}
+
+/// `$$TMP/x`, `$$SCRATCH` and the like say what they are by name.
+priv fn named_temp(path: str) -> bool {
+    for p in ["$$TMP", "$${TMP", "$$TEMP", "$${TEMP", "$$tmp", "$${tmp", "$$temp", "$${temp", "$$SCRATCH", "$$scratch", "$${scratch"] {
+        if path.starts_with(p) { return true }
+    }
+    false
+}
+
+priv fn spot_of(sh: Shell, w: Word) -> Spot {
+    let text = expand(sh, w.text)
+    if text.len() > 4096 { return Spot { zone: .Unknown } }
+    let full = text.clone()
+    if text == "~" || text.starts_with("~/") {
+        full = "${sh.home}${text[1..text.len()]}"
+    } else if text.starts_with("~") {
+        full = "/home/${text[1..text.len()]}"
+    } else if text.contains("$$") && named_temp(text) {
+        return Spot { zone: .Temp, wild: w.glob }
+    } else if !text.starts_with("/") {
+        if sh.lost || text.starts_with("$$") { return Spot { zone: .Unknown, wild: w.glob, secret: is_secret(segments(text)) } }
+        full = "${sh.cwd}/$text"
+    }
+    let parts = segments(full)
+    let secret = is_secret(parts)
+    let startup = is_startup(parts)
+    let build = is_built(parts)
+    // With no folder known, a plain name is taken to be in the project.
+    let zone = if !full.starts_with("/") { Zone.Project } else { zone_of(sh, parts) }
+    if text.contains("$$") && zone != .Temp { return Spot { zone: .Unknown, wild: w.glob, secret, startup } }
+    let top = zone == .Temp && is_temp_top(parts)
+    Spot { zone, top, wild: w.glob, build, secret, startup }
+}

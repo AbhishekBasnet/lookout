@@ -1,0 +1,38 @@
+/// PURPOSE  Things that happened, newest first, as a column of times joined by a line.
+/// WHY      The session pane and the helper page tell their stories in the same way.
+/// EFFECTS  none
+namespace lookout.screen
+
+/// One thing that happened. `glyph` marks it on the line; "" draws a plain join.
+/// `note` is a short fact at the right edge, such as "still running".
+priv struct Moment { when: str, glyph: str, said: str, note: str, ink: tui.Color }
+
+/// Something finished and unremarkable.
+priv fn moment(when: str, said: str) -> Moment { Moment { when: when.clone(), glyph: "", said: said.clone(), note: "", ink: soft_ink() } }
+
+/// ```
+/// timeline([Moment { when: "20 sec ago", glyph: "◐", said: "Checking the tests", note: "still running", ink: working_ink() },
+///           moment("2 min ago", "Changing upload.ts"), moment("5 min ago", "Reading notes.md")], 60)
+/// 20 sec ago ◐ Checking the tests              still running
+///  2 min ago ├ Changing upload.ts
+///  5 min ago └ Reading notes.md
+/// ```
+priv fn timeline(moments: Vec<Moment>, width: u64) -> Vec<Line> {
+    let times = 0u64
+    for m in moments { times = std.num.max(times, columns_of(m.when)) }
+    let out: Vec<Line> = []
+    for i in 0..moments.len() { out.push(moment_row(moments[i], times, i == 0, i + 1 == moments.len(), width)) }
+    out
+}
+
+priv fn moment_row(m: Moment, times: u64, newest: bool, oldest: bool, width: u64) -> Line {
+    let join = if newest && oldest { "─" } else if newest { "┌" } else if oldest { "└" } else { "├" }
+    let mark = if m.glyph.is_empty() { span(join, edge_ink()) } else { strong(m.glyph, m.ink) }
+    let start: Vec<Span> = [
+        span("${spaces(times - columns_of(m.when))}${m.when} ", faint_ink()),
+        mark,
+        span(" ${m.said}", if m.glyph.is_empty() { soft_ink() } else { text_ink() }),
+    ]
+    if m.note.is_empty() { return line(clip(start, width)) }
+    line(spread(start, [span(m.note, m.ink)], width))
+}

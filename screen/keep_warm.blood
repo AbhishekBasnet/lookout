@@ -1,0 +1,62 @@
+/// PURPOSE  The "Keep warm" button under the cache bar, and what pressing it does.
+/// WHY      The button, the question and the answer belong together, apart from the cache words.
+/// RULES    Two presses: the first only asks. One message for each yes, never by itself.
+///          The cost is always worded as an estimate.
+/// EFFECTS  none (action/ does the typing)
+namespace lookout.screen
+
+/// The row under the cache bar; none when there is nothing to offer.
+priv fn keep_warm_rows(x: lookout.model.Session, now_ns: i64, width: u64) -> Vec<Line> {
+    match lookout.model.warm_offer(x, now_ns) {
+        .Ready => {},
+        .Paused => return [],
+        .HelpersBusy => return [],
+        .NotResting => return [],
+        .NotWarm => return [],
+        .NoPane => return [],
+    }
+    // Indented like a value, so that it lines up with the bar above it.
+    let spans: Vec<Span> = [span(spaces(LABEL_WIDTH), press_ink()), span("[ ", press_ink()), strong("W Keep warm", press_ink()), span(" ]", press_ink())]
+    let cost = lookout.model.keep_warm_cost(x)
+    let said = if cost == "not known" { "  cost not known" } else { "  $cost" }
+    // Half a price could be read as a smaller one, so it is all or nothing.
+    if spans_width(spans) + columns_of(said) <= width { spans.push(span(said, faint_ink())) }
+    [Line { spans: clip(spans, width), tap: .KeepWarm, mark: .Plain }]
+}
+
+/// The first press asks, the second one orders it.
+priv fn press_keep_warm(mut s: State) {
+    if s.warming is .Some(_) || s.jump is .Pending { pid: _ } { return }
+    // Nothing may be ordered that the person can't read.
+    if s.columns < MIN_COLUMNS || s.rows < MIN_ROWS { return }
+    let .Some(pid) = jump_target(s) else { return }
+    let .Some(x) = find_session(s, pid) else { return }
+    let why = lookout.model.warm_offer(x, now_of(s))
+    let asked = s.notice is .AskWarm { pid: before } && before == pid
+    match why {
+        .Ready => if asked {
+            s.notice = .Nothing
+            s.warming = .Some(pid)
+            s.order = .Some(lookout.model.Order.KeepWarm { pid })
+        } else {
+            s.notice = .AskWarm { pid }
+        },
+        .Paused => { s.notice = .NoWarm { pid, why } },
+        .HelpersBusy => { s.notice = .NoWarm { pid, why } },
+        .NotResting => { s.notice = .NoWarm { pid, why } },
+        .NotWarm => { s.notice = .NoWarm { pid, why } },
+        .NoPane => { s.notice = .NoWarm { pid, why } },
+    }
+}
+
+priv fn keep_warm_done(mut s: State, note: str) {
+    let asked = std.mem.replace(mut s.warming, .None)
+    let text = clean_text(note)
+    s.notice = if !text.is_empty() {
+        Notice.WarmRefused { text }
+    } else if asked is .Some(pid) {
+        Notice.WarmSent { pid }
+    } else {
+        Notice.Nothing
+    }
+}

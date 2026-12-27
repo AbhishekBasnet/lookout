@@ -1,0 +1,68 @@
+/// PURPOSE  Put rows on the terminal: backgrounds, clicks, and the titled panel.
+/// WHY      The only place that talks to the toolkit's layout for page content.
+/// RULES    A click target is exactly the row that is drawn, never the border beside it.
+/// EFFECTS  none
+namespace lookout.screen
+
+priv fn message_of(tap: Tap) -> Option<lookout.model.Msg> {
+    match tap {
+        .Nothing => .None,
+        .Session { pid } => .Some(lookout.model.Msg.PickSession { pid }),
+        .Helper { id } => .Some(lookout.model.Msg.PickHelper { id: id.clone() }),
+        .Tab { index } => .Some(lookout.model.Msg.PickTab { index }),
+        .Jump => .Some(lookout.model.Msg.PressedJump),
+        .Open => .Some(lookout.model.Msg.PressedOpen),
+        .Back => .Some(lookout.model.Msg.PressedBack),
+        .KeepWarm => .Some(lookout.model.Msg.PressedKeepWarm),
+    }
+}
+
+priv fn ground_of(mark: Mark, page: tui.Color) -> tui.Color {
+    match mark {
+        .Plain => page,
+        .Heading => page,
+        .Card => panel_color(),
+        .Selected => selected_color(),
+    }
+}
+
+/// `page` is the surface underneath, used by rows that have no background of their own.
+priv fn paint_line(mut v: tui.View<lookout.model.Msg>, l: Line, width: u64, page: tui.Color) {
+    let ground = ground_of(l.mark, page)
+    v.row(tui.Box { width: .Fixed(width.to_u16()), height: .Fixed(1), background: ground }) { mut v =>
+        paint_spans(mut v, clip(l.spans, width), ground)
+    }
+    if message_of(l.tap) is .Some(m) { v.on_click(m.clone()) }
+}
+
+priv fn paint_spans(mut v: tui.View<lookout.model.Msg>, spans: Vec<Span>, ground: tui.Color) {
+    v.rich(tui.TextOptions { background: ground }) { mut v =>
+        for s in spans { v.span(s.text, tui.Style { foreground: s.ink, background: s.back, bold: s.bold }) }
+    }
+}
+
+/// Rows straight on the page, one below the other.
+priv fn paint_rows(mut v: tui.View<lookout.model.Msg>, lines: Vec<Line>, width: u64, height: u64) {
+    v.col(tui.Box { width: .Fixed(width.to_u16()), height: .Fixed(height.to_u16()) }) { mut v =>
+        for l in lines { paint_line(mut v, l, width, background()) }
+    }
+}
+
+/// A titled rounded panel (see panel.blood) showing `lines` from row `first`.
+/// Rows should be made for `panel_inside(width)` columns.
+///
+/// Example: `paint_panel(mut v, titled("Help"), help_lines(panel_inside(80)), 80, 20, 0)`
+priv fn paint_panel(mut v: tui.View<lookout.model.Msg>, p: Panel, lines: Vec<Line>, width: u64, height: u64, first: u64) {
+    let edge = panel_edge(p)
+    v.col(tui.Box { width: .Fixed(width.to_u16()), height: .Fixed(height.to_u16()), background: background() }) { mut v =>
+        paint_line(mut v, line(panel_top(p, width)), width, background())
+        for i in first..first + (height - std.num.min(height, 2)) {
+            v.row(tui.Box { width: .Fill, height: .Fixed(1), background: background() }) { mut v =>
+                v.text("│ ", tui.TextOptions { foreground: edge })
+                paint_line(mut v, if i < lines.len() { lines[i].clone() } else { blank() }, panel_inside(width), background())
+                v.text(" │", tui.TextOptions { foreground: edge })
+            }
+        }
+        paint_line(mut v, line(panel_bottom(p, width, first < scroll_limit(lines.len(), height))), width, background())
+    }
+}

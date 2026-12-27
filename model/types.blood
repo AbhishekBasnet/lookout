@@ -1,0 +1,255 @@
+/// PURPOSE  Every data type shared between folders. Read this file first.
+/// WHY      One vocabulary in one place: reader/ produces these, screen/ consumes them,
+///          so neither has to know how the other works.
+/// EFFECTS  none
+namespace lookout.model
+
+@derive(Copy, Eq, Show)
+pub enum SessionState { Working, NeedsYou, Resting, Unknown }
+
+@derive(Copy, Eq, Show)
+pub enum HelperState { Working, Quiet, Finished, Stopped, Ended }
+
+/// What the newest record in a log was. Used to tell "running a tool" from "thinking".
+@derive(Copy, Eq, Show)
+pub enum Ending { None, ToolCall, ToolResult, Text, Interrupted }
+
+/// A tool call in words. `plain` is safe to show by default; `full` may hold a search,
+/// a web address or a file name's surroundings, and is shown only when details are on.
+@derive(Eq, Show)
+pub struct Phrase { plain: str, full: str }
+
+/// Whether the file behind some facts could be read the last time we tried.
+/// `Unreadable` facts are what was learned before the failure, so they may be out of date.
+@derive(Copy, Eq, Show)
+pub enum LogRead { Complete, Unreadable }
+
+/// What Claude's note about a helper says, and only while it still holds.
+@derive(Copy, Eq, Show)
+pub enum HelperMark { Unmarked, Finished, Stopped }
+
+/// Whether a tool call was turned down before it ran, and by whom. `ByPerson` only when
+/// Claude's log says a person did it; anything less certain stays `NotRefused`.
+@derive(Copy, Eq, Show)
+pub enum Refusal { NotRefused, ByPerson, ByRules }
+
+/// One tool call. A refused call is also `done`: nothing more will happen to it.
+pub struct Step { call_id: str, at_ns: i64, say: Phrase, done: bool, refusal: Refusal = Refusal.NotRefused }
+
+/// One browser call on one tab. `end_ns` is 0 while the result has not been seen.
+pub struct TabUse { call_id: str, who: str, tab: u64, start_ns: i64, end_ns: i64 }
+
+/// How long Claude's service keeps a conversation ready after each request.
+@derive(Copy, Eq, Show)
+pub enum Keep { NotKnown, FiveMinutes, OneHour }
+
+/// One request Claude Code sent. It counts only once a reply to it is seen.
+pub struct Request { id: str, at_ns: i64, keep: Keep }
+
+/// What Claude's service holds of the conversation, as far as the log can tell.
+/// `Shortened`: Claude Code summarised it and nothing has been sent since.
+@derive(Copy, Eq, Show)
+pub enum Saved { Nothing, Since { at_ns: i64, keep: Keep }, Shortened }
+
+/// The only conversation text the app keeps: tidied, capped excerpts of the newest message
+/// from the person and of Claude's newest finished reply. Times are 0 if there is none yet.
+/// `question` is the reply's last paragraph, and only when that ends with a question mark.
+/// `keeping`: Lookout's own keep-warm message was the last one, and its "ok" is still to come.
+@derive(Eq, Show)
+pub struct Talk { asked: str = "", asked_ns: i64 = 0, reply: str = "", question: str = "", reply_ns: i64 = 0, keeping: bool = false }
+
+/// What Claude Code says it runs with, from the newest reply. Shown only with details on.
+@derive(Eq, Show)
+pub struct Setup { model: str = "", effort: str = "", branch: str = "", version: str = "" }
+
+/// Tokens used and what they would cost at pay-per-use prices, added up in cost.blood.
+/// `input` includes `reread`, the part read again from the cache. `nanos` are billionths of a
+/// dollar. `unpriced` counts requests whose price isn't known; `nanos` leaves them out.
+@derive(Copy, Eq, Show)
+pub struct Spend { input: u64 = 0, reread: u64 = 0, written: u64 = 0, nanos: u64 = 0, unpriced: u64 = 0 }
+
+/// A part of the computer a tool call reaches, from the everyday down to the deepest.
+/// Judged in reach/reach.blood from what was asked for, not from watching the computer.
+@derive(Copy, Eq, Show)
+pub enum Layer { Project, YourFiles, Internet, Programs, Software, System, Admin, Hardware }
+
+/// How much harm a call could do. `Careful`: hard to undo or reaches outside the project.
+/// `Dangerous`: could lose work, open up the computer or break it. `Ordinary` is no promise of safety.
+@derive(Copy, Eq, Show)
+pub enum Risk { Ordinary, Careful, Dangerous }
+
+/// What reach/reach.blood makes of one tool call. `kind` says what sort of thing ran ("Python script",
+/// "Shell commands") and `why` what makes it risky, "" if ordinary. Both are fixed words of ours
+/// and never hold anything from the command. `changes` is false if it only looks.
+@derive(Eq, Show)
+pub struct Reach { kind: str, layers: Vec<Layer>, changes: bool, risk: Risk, why: str }
+
+/// One tool call and what it reached. A call that isn't `done` is still running.
+/// `failed`: it reported an error, so it may have done only part of it, or nothing.
+pub struct Deed { call_id: str, at_ns: i64, say: Phrase, reach: Reach, done: bool = false, failed: bool = false, refusal: Refusal = Refusal.NotRefused }
+
+/// What was done to a file or folder, from the mildest to the strongest.
+@derive(Copy, Eq, Show)
+pub enum Touch { Looked, Changed, Deleted }
+
+/// One file or folder a tool call names, as a full path when the log lets us work it out.
+/// `is_folder` only when that is clear from the call.
+@derive(Eq, Show)
+pub struct Place { path: str, touch: Touch, is_folder: bool = false }
+
+/// One file or folder over a whole log: each path is listed once. `times` counts the calls that
+/// named it, `at_ns` is the newest, and `touch` the strongest thing done to it.
+@derive(Eq, Show)
+pub struct Visit { path: str, touch: Touch, is_folder: bool, times: u64, at_ns: i64 }
+
+/// Everything learned by reading one log from its start to `offset`.
+pub struct LogFacts {
+    offset: u64 = 0,
+    steps: Vec<Step> = [],
+    ending: Ending = Ending.None,
+    last_ns: i64 = 0,
+    spend: Spend = Spend {},
+    last_message: str = "",
+    tab_uses: Vec<TabUse> = [],
+    browser_ns: i64 = 0,
+    loose_ns: i64 = 0,
+    before_clear: str = "",
+    lines: u64 = 0,
+    bad_lines: u64 = 0,
+    read: LogRead = LogRead.Complete,
+    // When the calls of the log's last ten minutes were made. `steps` is too short for this.
+    recent_calls: Vec<i64> = [],
+    // The newest calls that reached something, oldest first. Risky ones are kept longer, in `risky`.
+    deeds: Vec<Deed> = [],
+    risky: Vec<Deed> = [],
+    // Files and folders, most recently used last. `more_visits` counts older ones left out.
+    visits: Vec<Visit> = [],
+    more_visits: u64 = 0,
+    // From here on: read from a main session's log only, and left as they are for a helper.
+    requests: Vec<Request> = [],
+    saved: Saved = Saved.Nothing,
+    // Tokens Claude last had in view; 0 is not known.
+    context: u64 = 0,
+    talk: Talk = Talk {},
+    // Helpers still busy when Claude last ended its turn; 0 once it is active again.
+    awaited_helpers: u64 = 0,
+    // When the usage limit that stopped the session ends; 0 once a reply gets through.
+    limit_ends_ns: i64 = 0,
+    setup: Setup = Setup {},
+}
+
+/// A subagent. The app always calls it a "helper" on screen.
+pub struct Helper {
+    id: str,
+    kind: str,
+    job: str,
+    state: HelperState,
+    age_s: u64,
+    facts: LogFacts,
+}
+
+/// An estimate of whether Claude's service still has the conversation ready, judged in
+/// cache.blood. `left_s` is counted from the start of the newest request that got a reply.
+/// `RunningOut` is `Warm` with little time left. `InUse` renews itself with each request.
+@derive(Copy, Eq, Show)
+pub enum CacheState {
+    NotKnown,
+    NothingSaved,
+    Shortened,
+    InUse,
+    Warm { left_s: u64 },
+    RunningOut { left_s: u64 },
+    ProbablyCold,
+    Cold { since_s: u64 },
+}
+
+/// Roughly how much Claude has in view.
+@derive(Copy, Eq, Show)
+pub enum TalkSize { NotKnown, Short, Medium, Long }
+
+/// A program running now that a session started, seen on the computer itself and not in a log.
+/// `name` is the program and at most its script's file name, never its other arguments: they can
+/// hold passwords. `ports` are those it accepts connections on. `memory_kb` is 0 if not known.
+@derive(Eq, Show)
+pub struct Program { pid: u64, name: str, age_s: u64, memory_kb: u64 = 0, ports: Vec<u64> = [] }
+
+/// One running Claude Code session. Identity is `pid` + `proc_start`, because the
+/// session id changes when the user runs /clear.
+pub struct Session {
+    pid: u64,
+    proc_start: str,
+    id: str,
+    name: str,
+    folder: str,
+    state: SessionState,
+    waiting_for: str,
+    state_age_s: u64,
+    pane: str,
+    has_browser: bool,
+    log_found: bool,
+    facts: LogFacts,
+    helpers: Vec<Helper>,
+    pulse: Vec<u64>,
+    warnings: Vec<TabWarning>,
+    cache: CacheState = CacheState.NotKnown,
+    size: TalkSize = TalkSize.NotKnown,
+    // Longest running first.
+    programs: Vec<Program> = [],
+}
+
+/// Two helpers seen on one tab, or a browser call that named no tab.
+pub struct TabWarning { tab: u64, first: str, second: str, at_ns: i64, no_tab: bool }
+
+/// One complete look at the computer. The screen only ever draws the newest one.
+/// `unread` lists files and folders that exist but could not be read or understood.
+/// They are untrusted text, like everything from disk.
+pub struct Snapshot { taken_ns: i64, sessions: Vec<Session>, problem: str, unread: Vec<str> = [] }
+
+/// How a Claude Code version compares with the ones Lookout was tested with (version.blood).
+@derive(Copy, Eq, Show)
+pub enum Standing { NotKnown, Tested, OneBefore, Older, Newer }
+
+/// `NotSeen`: nothing has happened yet that would show it.
+@derive(Copy, Eq, Show)
+pub enum Proof { Works, NotSeen, Broken }
+
+/// Something Lookout relies on. `what` is a fixed sentence of ours, never text from a file.
+@derive(Eq, Show)
+pub struct Check { what: str, proof: Proof }
+
+/// `found`: the notes for this version were there to read. `total` counts all changes in them,
+/// `lines` holds the few that touch what Lookout reads.
+@derive(Eq, Show)
+pub struct Notes { found: bool = false, total: u64 = 0, lines: Vec<str> = [] }
+
+/// `installed` is "" when not known. `checks` and `notes` are empty unless `standing` is
+/// `Newer` or `Older`.
+@derive(Eq, Show)
+pub struct VersionReport { installed: str = "", standing: Standing = Standing.NotKnown, checks: Vec<Check> = [], notes: Notes = Notes {} }
+
+/// One open session while Lookout starts: its logs are long, so the screen shows how far it is.
+/// `bytes` is the size of all its logs, to weigh the progress bar; 0 when not known.
+pub struct LoadStep { pid: u64, name: str, bytes: u64, done: bool }
+
+/// Everything that can arrive at the screen: from the background reader or a mouse click.
+pub enum Msg {
+    /// Only before the first `Looked`: every open session, in the order they are read.
+    Loading { steps: Vec<LoadStep> },
+    Looked { snap: Snapshot },
+    /// Only when it differs from the last one sent.
+    Versions { report: VersionReport },
+    Jumped { note: str },
+    PickSession { pid: u64 },
+    PickHelper { id: str },
+    PickTab { index: u64 },
+    PressedJump,
+    PressedOpen,
+    PressedBack,
+    PressedKeepWarm,
+    /// The answer to `Order.KeepWarm`: "" when the message was typed, otherwise why not.
+    KeptWarm { note: str },
+}
+
+/// What the screen may ask the background task to do.
+@derive(Copy)
+pub enum Order { Jump { pid: u64 }, KeepWarm { pid: u64 } }

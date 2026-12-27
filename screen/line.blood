@@ -1,0 +1,100 @@
+/// PURPOSE  Rows of coloured text, each optionally clickable or selected.
+/// WHY      Every page is a list of these, so fitting, wrapping, scrolling and clicking are
+///          written once (see paint.blood).
+/// EFFECTS  none
+namespace lookout.screen
+
+/// `back` left out means "whatever the row is painted on".
+priv struct Span { text: str, ink: tui.Color, bold: bool, back: tui.Color = tui.Color {} }
+
+/// What a click on a row or hint does.
+priv enum Tap { Nothing, Session { pid: u64 }, Helper { id: str }, Tab { index: u64 }, Jump, Open, Back, KeepWarm }
+
+/// What kind of row this is, which decides its background and how the list scrolls.
+///   Plain     sits on the page
+///   Heading   names a group; stays on top while its group is scrolled (see window.blood)
+///   Card      part of a session card
+///   Selected  the selected card or helper; always scrolled into view
+@derive(Copy)
+priv enum Mark { Plain, Heading, Card, Selected }
+
+priv struct Line { spans: Vec<Span>, tap: Tap, mark: Mark }
+
+priv fn span(text: str, ink: tui.Color) -> Span { Span { text: text.clone(), ink, bold: false } }
+priv fn strong(text: str, ink: tui.Color) -> Span { Span { text: text.clone(), ink, bold: true } }
+
+priv fn line(move spans: Vec<Span>) -> Line { Line { spans, tap: .Nothing, mark: .Plain } }
+priv fn one(text: str, ink: tui.Color) -> Line { line([span(text, ink)]) }
+priv fn blank() -> Line { line([]) }
+
+priv fn columns_of(text: str) -> u64 { ui.tokens.str_width_with(text, ui.tokens.WidthMethod.Unicode) }
+
+/// Cuts at the end with "…"; never splits a wide character.
+priv fn shorten(text: str, width: u64) -> str {
+    if columns_of(text) <= width { return text.clone() }
+    ui.tokens.fit(text, width, ui.tokens.Cut.Right)
+}
+
+/// Names keep both ends, where the telling words usually are.
+priv fn shorten_name(text: str, width: u64) -> str {
+    if columns_of(text) <= width { return text.clone() }
+    ui.tokens.fit(text, width, ui.tokens.Cut.Middle)
+}
+
+priv fn spans_width(spans: Vec<Span>) -> u64 {
+    let total = 0u64
+    for s in spans { total += columns_of(s.text) }
+    total
+}
+
+/// Drops whatever does not fit in `width` columns.
+priv fn clip(spans: Vec<Span>, width: u64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let used = 0u64
+    for s in spans {
+        if used >= width { break }
+        let text = shorten(s.text, width - used)
+        used += columns_of(text)
+        out.push(Span { text, ink: s.ink, bold: s.bold, back: s.back })
+    }
+    out
+}
+
+priv fn spaces(n: u64) -> str { repeated(" ", n) }
+
+/// `text` over and over until it is `width` columns long.
+priv fn repeated(text: str, width: u64) -> str {
+    let out = ""
+    for _ in 0..width { out.push(text) }
+    out
+}
+
+/// `left` is clipped so that `right` always stays visible at the right edge.
+priv fn spread(left: Vec<Span>, right: Vec<Span>, width: u64) -> Vec<Span> {
+    let right_width = spans_width(right)
+    if right_width + 1 >= width { return clip(left, width) }
+    let out = clip(left, width - right_width - 1)
+    out.push(span(spaces(width - right_width - spans_width(out)), text_ink()))
+    for s in right { out.push(s.clone()) }
+    out
+}
+
+/// Word-wraps into lines, each starting with `indent` spaces.
+priv fn wrapped(text: str, ink: tui.Color, indent: u64, width: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    if width <= indent + 1 { return out }
+    let room = width - indent
+    let at = 0u64
+    while at < text.len() {
+        let step = ui.tokens.wrap_break(text, at, text.len(), room)
+        let part: str = text[at..step.end].clone()
+        out.push(line([span(spaces(indent), ink), span(part, ink)]))
+        if step.next <= at { break }
+        at = step.next
+    }
+    out
+}
+
+priv fn append(mut to: Vec<Line>, move more: Vec<Line>) {
+    for l in move more { to.push(move l) }
+}

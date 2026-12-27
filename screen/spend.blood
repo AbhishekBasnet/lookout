@@ -1,0 +1,79 @@
+/// PURPOSE  Tokens and estimated cost: a row for each card, two for the summary, one line near the top
+///          of the session page and a section further down, and what Help says about them.
+/// WHY      The figure is easily mistaken for a bill, so the words around it live beside it.
+/// RULES    Always an estimate ("about", "at least"). Never call it what someone pays or owes.
+///          It has no state colour: spending is not trouble.
+/// EFFECTS  none
+namespace lookout.screen
+
+/// What the narrowest list (50 columns) leaves a card after its bar and indent.
+priv const CARD_ROOM: u64 = 46
+
+/// "1.2M in, 34.0k out"
+priv fn token_words(s: lookout.model.Spend) -> str {
+    "${lookout.model.count_words(s.input)} in, ${lookout.model.count_words(s.written)} out"
+}
+
+/// Nothing at all until there is something to count.
+priv fn spend_facts(x: lookout.model.Session, width: u64) -> Vec<Line> {
+    let s = lookout.model.session_spend(x)
+    if s.input == 0 && s.written == 0 { return [] }
+    [fact("Tokens", token_words(s), width), fact("Cost", lookout.model.cost_words(s), width)]
+}
+
+/// For a card in the list: "34.0k output tokens · about $$12.40 in all". "" when nothing was used.
+/// "in all", because the price is for what was read too, not only for the output beside it.
+priv fn card_spend(x: lookout.model.Session) -> str {
+    let s = lookout.model.session_spend(x)
+    if s.input == 0 && s.written == 0 { return "" }
+    let tokens = "${lookout.model.count_words(s.written)} output tokens"
+    let cost = cost_note(s)
+    if cost.contains("$$") { cost.push(" in all") }
+    let words = "$tokens · $cost"
+    // A comma is one column shorter, which the longest figures need in the narrowest list.
+    if columns_of(words) <= CARD_ROOM { words } else { "$tokens, $cost" }
+}
+
+/// `cost_words` for places without a "Cost" label in front.
+priv fn cost_note(s: lookout.model.Spend) -> str {
+    let words = lookout.model.cost_words(s)
+    if words.starts_with("not") { "cost $words" } else { words }
+}
+
+/// The same three figures in one line, high enough on the session page to be seen at once.
+priv fn spend_summary(x: lookout.model.Session, width: u64) -> Vec<Line> {
+    let s = lookout.model.session_spend(x)
+    if s.input == 0 && s.written == 0 { return [] }
+    [fact("Tokens", "${token_words(s)}, ${cost_note(s)}", width)]
+}
+
+priv fn spend_lines(x: lookout.model.Session, width: u64) -> Vec<Line> {
+    let s = lookout.model.session_spend(x)
+    if s.input == 0 && s.written == 0 { return [] }
+    let helpers = lookout.model.helpers_spend(x)
+    let input = "${lookout.model.count_words(s.input)} tokens"
+    let again = lookout.model.reread_percent(s)
+    if again > 0 { input.push(", $again% from the cache") }
+    let out: Vec<Line> = [
+        section("Tokens and cost", if x.helpers.is_empty() { "" } else { "with helpers" }, width),
+        fact("Input", input, width),
+        fact("Output", "${lookout.model.count_words(s.written)} tokens", width),
+        fact("Total", "${lookout.model.count_words(s.input.saturating_add(s.written))} tokens, ${cost_note(s)}", width),
+    ]
+    if helpers.nanos > 0 { out.push(fact("Helpers", "${lookout.model.money_words(helpers.nanos)} of the total", width)) }
+    if s.unpriced > 0 { append(mut out, wrapped("Lookout doesn't know the price of every model used here.", soft_ink(), LABEL_WIDTH, width)) }
+    append(mut out, wrapped("Estimated at pay-per-use prices. On a Pro or Max plan this isn't your bill.", soft_ink(), LABEL_WIDTH, width))
+    out.push(blank())
+    out
+}
+
+priv fn spend_help(width: u64) -> Vec<Line> {
+    let out: Vec<Line> = [section("Tokens and cost", "", width)]
+    for text in [
+        "Tokens are pieces of words. Input is what Claude read, output is what it wrote. Claude reads the whole conversation again for every step, so input grows quickly. Most of it comes from the cache, which is much cheaper.",
+        "Cost is an estimate at Anthropic's pay-per-use prices. On a plan such as Pro or Max it isn't your bill, and it doesn't show how much of your limit is left.",
+        "It is usually a little low, because Claude Code sends some requests it doesn't write down. After /clear the count starts again. Helpers that were still working then are counted only until they finish.",
+    ] { append(mut out, wrapped(text, text_ink(), 0, width)) }
+    out.push(blank())
+    out
+}

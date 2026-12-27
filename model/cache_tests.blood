@@ -1,0 +1,59 @@
+namespace lookout.model
+
+priv const SENT: i64 = 5000000000000
+
+priv fn after(state: SessionState, keep: Keep, seconds: i64) -> CacheState {
+    cache_state(LogFacts { saved: .Since { at_ns: SENT, keep } }, state, SENT + seconds * SECOND)
+}
+
+test "an hour's countdown changes at each limit" {
+    assert after(.Resting, .OneHour, 0) == .Warm { left_s: 3600 }
+    assert after(.Resting, .OneHour, 2999) == .Warm { left_s: 601 }
+    assert after(.Resting, .OneHour, 3000) == .RunningOut { left_s: 600 }
+    assert after(.Resting, .OneHour, 3599) == .RunningOut { left_s: 1 }
+    assert after(.Resting, .OneHour, 3600) == .ProbablyCold
+    assert after(.Resting, .OneHour, 4199) == .ProbablyCold
+    assert after(.Resting, .OneHour, 4200) == .Cold { since_s: 600 }
+}
+
+test "a five minute countdown changes at each limit" {
+    assert after(.Resting, .FiveMinutes, 179) == .Warm { left_s: 121 }
+    assert after(.Resting, .FiveMinutes, 180) == .RunningOut { left_s: 120 }
+    assert after(.Resting, .FiveMinutes, 299) == .RunningOut { left_s: 1 }
+    assert after(.Resting, .FiveMinutes, 300) == .ProbablyCold
+    assert after(.Resting, .FiveMinutes, 360) == .Cold { since_s: 60 }
+}
+
+test "only a working session with a fresh request is in use" {
+    assert after(.Working, .OneHour, 299) == .InUse
+    assert after(.Working, .OneHour, 300) == .Warm { left_s: 3300 }
+    assert after(.Working, .OneHour, 4200) == .Cold { since_s: 600 }
+    assert after(.Working, .FiveMinutes, 299) == .InUse
+    assert after(.Working, .FiveMinutes, 300) == .ProbablyCold
+    assert after(.NeedsYou, .OneHour, 10) == .Warm { left_s: 3590 }
+    assert after(.Unknown, .OneHour, 10) == .Warm { left_s: 3590 }
+}
+
+test "a request from the future counts as just sent" {
+    assert after(.Resting, .OneHour, -500) == .Warm { left_s: 3600 }
+}
+
+test "nothing is claimed about a cache that can't be known" {
+    assert after(.Resting, .NotKnown, 10) == .NotKnown
+    let f = LogFacts { saved: .Since { at_ns: SENT, keep: .OneHour }, read: .Unreadable }
+    assert cache_state(f, .Resting, SENT) == .NotKnown
+}
+
+test "no request and a shortened conversation each have their own state" {
+    assert cache_state(LogFacts {}, .Resting, SENT) == .NothingSaved
+    assert cache_state(LogFacts { saved: .Shortened }, .Working, SENT) == .Shortened
+}
+
+test "conversation sizes change at their limits" {
+    assert talk_size(0) == .NotKnown
+    assert talk_size(1) == .Short
+    assert talk_size(49999) == .Short
+    assert talk_size(50000) == .Medium
+    assert talk_size(149999) == .Medium
+    assert talk_size(150000) == .Long
+}

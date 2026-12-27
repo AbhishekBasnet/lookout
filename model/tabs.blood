@@ -1,0 +1,67 @@
+/// PURPOSE  Spot two agents that may be using the same Chrome tab.
+/// WHY      Agents on different tabs are fine and very common, so warning about "two agents
+///          in the browser" would nearly always be a false alarm. Only a shared tab matters.
+/// RULE     Warn when, on one tab, two agents' calls overlap in time, or A, then B, then A
+///          again happens within two minutes. A single handoff is normal: no warning.
+///          Also warn when a call named no tab while another agent was in the browser.
+/// EFFECTS  none
+namespace lookout.model
+
+priv const BACK_AND_FORTH_NS: i64 = 120000000000
+priv const LOOSE_WINDOW_NS: i64 = 60000000000
+// An agent that died mid-call leaves it open for good. Real calls almost never pass five minutes.
+priv const LONGEST_CALL_NS: i64 = 300000000000
+
+/// `uses` may be in any order. At most one warning per tab: the newest.
+pub fn shared_tabs(uses: Vec<TabUse>, now_ns: i64) -> Vec<TabWarning> {
+    let sorted = uses.clone()
+    // By tab first, so a call is only compared with others on its own tab. A long session has
+    // thousands of calls, and every look compares them again.
+    sorted.sort_by { a, b => if a.tab == b.tab { a.start_ns.cmp(b.start_ns) } else { a.tab.cmp(b.tab) } }
+    let out: Vec<TabWarning> = []
+    let n = sorted.len()
+    for i in 0..n {
+        for j in i + 1..n {
+            if sorted[j].tab != sorted[i].tab { break }
+            if sorted[j].who != sorted[i].who {
+                let i_end = call_end(sorted[i], now_ns)
+                if sorted[j].start_ns < i_end || comes_back(sorted, i, j) {
+                    note(mut out, TabWarning { tab: sorted[i].tab, first: sorted[i].who.clone(), second: sorted[j].who.clone(), at_ns: sorted[j].start_ns, no_tab: false })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn call_end(use: TabUse, now_ns: i64) -> i64 {
+    if use.end_ns != 0 { return use.end_ns }
+    std.num.min(now_ns, use.start_ns + LONGEST_CALL_NS)
+}
+
+priv fn comes_back(sorted: Vec<TabUse>, i: u64, j: u64) -> bool {
+    for k in j + 1..sorted.len() {
+        if sorted[k].tab != sorted[i].tab || sorted[k].start_ns - sorted[i].start_ns > BACK_AND_FORTH_NS { return false }
+        if sorted[k].who == sorted[i].who { return true }
+    }
+    false
+}
+
+priv fn note(mut out: Vec<TabWarning>, move w: TabWarning) {
+    for i in 0..out.len() {
+        if out[i].tab == w.tab {
+            if w.at_ns > out[i].at_ns { out[i] = move w }
+            return
+        }
+    }
+    out.push(move w)
+}
+
+/// `loose_ns`: when agent A last called the browser without naming a tab.
+/// `other_ns`: when agent B last used the browser at all.
+pub fn loose_call(who: str, loose_ns: i64, other: str, other_ns: i64) -> Option<TabWarning> {
+    if loose_ns == 0 || other_ns == 0 { return .None }
+    let gap = if loose_ns > other_ns { loose_ns - other_ns } else { other_ns - loose_ns }
+    if gap > LOOSE_WINDOW_NS { return .None }
+    .Some(TabWarning { tab: 0, first: who.clone(), second: other.clone(), at_ns: loose_ns, no_tab: true })
+}

@@ -1,0 +1,156 @@
+/// PURPOSE  Turn token counts into an estimated cost, and both into words.
+/// WHY      Prices change and models get added, so they sit in one table.
+/// RULES    Never guess a price: requests of a model that isn't listed are counted as
+///          `unpriced`, and the words then say "at least" or "not known".
+///          The total is always an estimate: Claude Code also sends requests it never logs.
+/// EFFECTS  none
+/// WHERE THE PRICES COME FROM  https://platform.claude.com/docs/en/about-claude/pricing,
+///          read on 2026-12-27. To add a model, add a row to `price_of`.
+namespace lookout.model
+
+/// What one request used, as its reply reports it. `stored_long` is kept for an hour and
+/// costs more than `stored_short`, which is kept for five minutes.
+@derive(Copy)
+pub struct Usage {
+    fresh: u64 = 0,
+    reread: u64 = 0,
+    stored_short: u64 = 0,
+    stored_long: u64 = 0,
+    written: u64 = 0,
+    searches: u64 = 0,
+    fast: bool = false,
+    us_only: bool = false,
+}
+
+/// Billionths of a dollar for one token, which is a thousand times the dollars per million.
+@derive(Copy)
+priv struct Price { fresh: u64, reread: u64, written: u64 }
+
+priv const CENT: u64 = 10000000
+// 10 dollars per 1,000.
+priv const WEB_SEARCH: u64 = 10000000
+priv const LONG_HAIKU_PROMPT: u64 = 100000
+
+priv fn price_of(model: str, prompt: u64) -> Option<Price> {
+    if model == "claude-haiku-5-5" {
+        return .Some(if prompt > LONG_HAIKU_PROMPT { Price { fresh: 500, reread: 50, written: 2500 } } else { Price { fresh: 100, reread: 10, written: 500 } })
+    }
+    let table = [
+        ("claude-fable-5-2", 8000u64, 200u64, 40000u64),
+        ("claude-mythos-5-2", 8000, 200, 40000),
+        ("claude-fable-5-1", 10000, 250, 50000),
+        ("claude-mythos-5-1", 10000, 250, 50000),
+        ("claude-fable-5", 10000, 1000, 50000),
+        ("claude-mythos-5", 10000, 1000, 50000),
+        ("claude-opus-5-6", 4000, 200, 20000),
+        ("claude-opus-5-5", 4000, 200, 20000),
+        ("claude-opus-5", 5000, 500, 25000),
+        ("claude-opus-4-8", 5000, 500, 25000),
+        ("claude-opus-4-7", 5000, 500, 25000),
+        ("claude-opus-4-6", 5000, 500, 25000),
+        ("claude-opus-4-5", 5000, 500, 25000),
+        ("claude-opus-4-1", 15000, 1500, 75000),
+        ("claude-opus-4", 15000, 1500, 75000),
+        ("claude-sonnet-5-6", 2000, 100, 10000),
+        ("claude-sonnet-5-5", 2000, 100, 10000),
+        ("claude-sonnet-5", 2000, 200, 10000),
+        ("claude-sonnet-4-6", 3000, 300, 15000),
+        ("claude-sonnet-4-5", 3000, 300, 15000),
+        ("claude-sonnet-4", 3000, 300, 15000),
+        ("claude-haiku-4-5", 1000, 100, 5000),
+    ]
+    for (name, fresh, reread, written) in table {
+        if model == name { return .Some(Price { fresh, reread, written }) }
+    }
+    .None
+}
+
+/// "claude-haiku-4-5-20251001" and "claude-opus-5-6[1m]" are priced like the plain name.
+priv fn plain_model(model: str) -> str {
+    let name = if model.ends_with("[1m]") { model[0..model.len() - 4].clone() } else { model.clone() }
+    let parts: Vec<str> = []
+    for p in name.split("-") { parts.push(p.clone()) }
+    let last = if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+    if last.len() == 8 && last.starts_with("20") { name[0..name.len() - 9].clone() } else { name }
+}
+
+priv fn has_fast_price(model: str) -> bool {
+    for name in ["claude-fable-5-2", "claude-mythos-5-2", "claude-opus-5-6", "claude-opus-5-5", "claude-opus-5"] { if model == name { return true } }
+    false
+}
+
+priv fn input_of(u: Usage) -> u64 { u.fresh.saturating_add(u.reread).saturating_add(u.stored_short).saturating_add(u.stored_long) }
+
+/// Billionths of a dollar, or None when the price isn't known.
+priv fn cost_of(model: str, u: Usage) -> Option<u64> {
+    let name = plain_model(model)
+    let .Some(p) = price_of(name, input_of(u)) else { return .None }
+    if u.fast && !has_fast_price(name) { return .None }
+    let total = u.fresh.saturating_mul(p.fresh)
+        .saturating_add(u.reread.saturating_mul(p.reread))
+        .saturating_add(u.stored_short.saturating_mul(p.fresh * 5 / 4))
+        .saturating_add(u.stored_long.saturating_mul(p.fresh * 2))
+        .saturating_add(u.written.saturating_mul(p.written))
+    if u.fast { total = total.saturating_mul(2) }
+    if u.us_only { total = total.saturating_add(total / 10) }
+    .Some(total.saturating_add(u.searches.saturating_mul(WEB_SEARCH)))
+}
+
+/// What one request adds to a total.
+pub fn spend_of(model: str, u: Usage) -> Spend {
+    let input = input_of(u)
+    // Claude Code's own error lines look like replies but used nothing.
+    if input == 0 && u.written == 0 { return Spend {} }
+    let cost = cost_of(model, u)
+    Spend { input, reread: u.reread, written: u.written, nanos: cost ?? 0, unpriced: if cost is .None { 1 } else { 0 } }
+}
+
+pub fn both(a: Spend, b: Spend) -> Spend {
+    Spend {
+        input: a.input.saturating_add(b.input),
+        reread: a.reread.saturating_add(b.reread),
+        written: a.written.saturating_add(b.written),
+        nanos: a.nanos.saturating_add(b.nanos),
+        unpriced: a.unpriced.saturating_add(b.unpriced),
+    }
+}
+
+/// `a` less a part of it that is counted somewhere else.
+pub fn without(a: Spend, part: Spend) -> Spend {
+    Spend {
+        input: a.input.saturating_sub(part.input),
+        reread: a.reread.saturating_sub(part.reread),
+        written: a.written.saturating_sub(part.written),
+        nanos: a.nanos.saturating_sub(part.nanos),
+        unpriced: a.unpriced.saturating_sub(part.unpriced),
+    }
+}
+
+pub fn helpers_spend(s: Session) -> Spend {
+    let total = Spend {}
+    for h in s.helpers { total = both(total, h.facts.spend) }
+    total
+}
+
+/// A session's own use plus all its helpers'.
+pub fn session_spend(s: Session) -> Spend { both(s.facts.spend, helpers_spend(s)) }
+
+/// Rounded to the cent: "$$3.07".
+pub fn money_words(nanos: u64) -> str {
+    if nanos < CENT { return "less than $$0.01" }
+    let cents = nanos.saturating_add(CENT / 2) / CENT
+    let rest = cents % 100
+    "$$${cents / 100}.${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+pub fn cost_words(s: Spend) -> str {
+    if s.nanos == 0 { return if s.unpriced > 0 { "not known" } else { "nothing yet" } }
+    if s.unpriced > 0 { return if s.nanos < CENT { "not fully known" } else { "at least ${money_words(s.nanos)}" } }
+    if s.nanos < CENT { money_words(s.nanos) } else { "about ${money_words(s.nanos)}" }
+}
+
+/// How much of the input was read again from the cache, from 0 to 100.
+pub fn reread_percent(s: Spend) -> u64 {
+    // Dividing first keeps absurdly large counts from overflowing.
+    if s.input < 1000 { 0 } else { (s.reread / 1000) * 100 / (s.input / 1000) }
+}

@@ -1,0 +1,108 @@
+/// PURPOSE  Going into a page and back out of it.
+/// WHY      Esc must lead back to where the person came from, however they got here.
+/// RULES    Browser and Help are side trips: going back never leads to them.
+/// EFFECTS  none
+namespace lookout.screen
+
+priv fn go_to(mut s: State, move page: Page) {
+    let from = std.mem.replace(mut s.page, move page)
+    let worth_keeping = match from { .Sessions => true, .Session { pid: _ } => true, .Helper { pid: _, id: _ } => true, .Browser => false, .Help => false, .Closed => false }
+    if worth_keeping { s.trail.push(move from) }
+    scroll_to_top(mut s)
+}
+
+/// Also the way out of a page whose subject has gone.
+priv fn go_back(mut s: State) {
+    s.page = s.trail.pop() ?? Page.Sessions
+    scroll_to_top(mut s)
+    if s.page is .Session { pid } {
+        // The helper just looked at stays picked, so the next one is one key away.
+        if cursor_pid(s) is .Some(chosen) && chosen == pid { show_picked(mut s, pid) } else { select_session(mut s, pid) }
+    }
+    if s.page is .Sessions && s.cursor is .Helper { pid, id: _ } { select_session(mut s, pid) }
+}
+
+priv fn go_home(mut s: State) {
+    s.trail = []
+    go_back(mut s)
+}
+
+/// Opens a session's page as if from the list.
+priv fn open_session(mut s: State, pid: u64) {
+    go_home(mut s)
+    select_session(mut s, pid)
+    go_to(mut s, .Session { pid })
+}
+
+priv fn open_helper(mut s: State, pid: u64, id: str) {
+    s.cursor = .Helper { pid, id: id.clone() }
+    go_to(mut s, .Helper { pid, id: id.clone() })
+}
+
+/// The → and I keys: from the list into a session, from a session into its picked helper.
+priv fn go_in(mut s: State) {
+    s.notice = .Nothing
+    let .Some(pid) = cursor_pid(s) else { return }
+    match s.page {
+        .Sessions => go_to(mut s, .Session { pid }),
+        .Session { pid: _ } => if s.cursor is .Helper { pid: owner, id } {
+            let helper = id.clone()
+            open_helper(mut s, owner, helper)
+        },
+        .Helper { pid: _, id: _ } => {},
+        .Browser => {},
+        .Help => {},
+        .Closed => {},
+    }
+}
+
+/// Programs that were in the last look and aren't any more. A number given to a new program
+/// counts as gone, because the person was looking at the old one.
+priv fn gone_since(s: State, next: lookout.model.Snapshot) -> Vec<u64> {
+    let out: Vec<u64> = []
+    // Hiding names leaves pid and start alone, so what is drawn will do.
+    let .Some(old) = s.shown else { return out }
+    for x in old.sessions {
+        let still = false
+        for y in next.sessions { if y.pid == x.pid && y.proc_start == x.proc_start { still = true } }
+        if !still { out.push(x.pid) }
+    }
+    out
+}
+
+@derive(Copy)
+priv enum Subject { Here, NoHelper, NoSession }
+
+/// Whether what a page is about is still there.
+priv fn subject_of(s: State, page: Page, gone: Vec<u64>) -> Subject {
+    let (pid, id) = match page {
+        .Session { pid } => (pid, ""),
+        .Helper { pid, id } => (pid, id.clone()),
+        .Sessions => return .Here,
+        .Browser => return .Here,
+        .Help => return .Here,
+        .Closed => return .Here,
+    }
+    if gone.contains(pid) { return .NoSession }
+    let .Some(x) = find_session(s, pid) else { return .NoSession }
+    if !id.is_empty() && helper_index(x, id) is .None { return .NoHelper }
+    .Here
+}
+
+/// After new data: leave pages whose subject has gone, and never lead back to one.
+priv fn settle_page(mut s: State, gone: Vec<u64>) {
+    let kept: Vec<Page> = []
+    for i in 0..s.trail.len() { if subject_of(s, s.trail[i], gone) is .Here { kept.push(s.trail[i].clone()) } }
+    s.trail = move kept
+    match subject_of(s, s.page, gone) {
+        .Here => {},
+        .NoSession => {
+            s.page = .Closed
+            scroll_to_top(mut s)
+        },
+        .NoHelper => {
+            go_back(mut s)
+            s.notice = .HelperGone
+        },
+    }
+}

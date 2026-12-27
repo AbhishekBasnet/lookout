@@ -1,0 +1,65 @@
+/// PURPOSE  A countdown bar: how much is left, in words and as a length.
+/// WHY      It knows nothing about what is running out; the caller decides the words and level.
+/// RULES    The words always carry the meaning, so the bar may be dropped when it is narrow.
+///          Time running out isn't a state of the session, so a bar is never amber, green or
+///          red; it only gets brighter when little is left.
+/// EFFECTS  none
+namespace lookout.screen
+
+/// How worried the reader should be. `Unknown` draws a dotted track, never a guess.
+@derive(Copy, Eq, Show)
+priv enum Level { Plenty, RunningOut, Over, Unknown }
+
+/// `left` is thousandths still remaining, 0 to 1000; larger values count as 1000.
+priv struct Countdown { label: str, words: str, left: u64, level: Level }
+
+priv const SHORTEST_BAR: u64 = 6
+
+/// The same muted blue as the history graphs, until there is little left.
+priv fn bar_ink(level: Level) -> tui.Color {
+    match level { .Plenty => graph_ink(), .RunningOut => text_ink(), .Over => edge_ink(), .Unknown => edge_ink() }
+}
+
+priv fn level_ink(level: Level) -> tui.Color {
+    match level {
+        .Plenty => soft_ink(),
+        .RunningOut => text_ink(),
+        .Over => faint_ink(),
+        .Unknown => faint_ink(),
+    }
+}
+
+/// ```
+/// countdown(Countdown { label: "Warm", words: "41 min left", left: 683, level: .Plenty }, 44)
+/// Warm        ━━━━━━━━━━━━╸──────  41 min left
+/// ```
+priv fn countdown(c: Countdown, width: u64) -> Line {
+    let gap = if columns_of(c.label) + 1 < LABEL_WIDTH { LABEL_WIDTH - columns_of(c.label) } else { 2 }
+    let start: Vec<Span> = [span("${c.label}${spaces(gap)}", faint_ink())]
+    let words = strong(c.words, level_ink(c.level))
+    let taken = spans_width(start) + columns_of(c.words) + 2
+    if taken + SHORTEST_BAR > width {
+        start.push(words)
+        return line(clip(start, width))
+    }
+    for s in countdown_bar(c, width - taken) { start.push(s.clone()) }
+    start.push(span("  ", faint_ink()))
+    start.push(words)
+    line(start)
+}
+
+/// Exactly `width` columns. Heavy line for what is left, light line for what has gone, so it
+/// can be read without colour.
+priv fn countdown_bar(c: Countdown, width: u64) -> Vec<Span> {
+    if c.level is .Unknown { return [span(repeated("┄", width), edge_ink())] }
+    if c.level is .Over { return [span(repeated("─", width), edge_ink())] }
+    let halves = std.num.min(c.left, 1000) * width * 2 / 1000
+    // Something is left, so never draw it as empty.
+    if halves == 0 && c.left > 0 && width > 0 { halves = 1 }
+    let full = halves / 2
+    let half = halves % 2
+    [
+        span("${repeated("━", full)}${repeated("╸", half)}", bar_ink(c.level)),
+        span(repeated("─", width - full - half), edge_ink()),
+    ]
+}

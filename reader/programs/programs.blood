@@ -1,0 +1,61 @@
+/// PURPOSE  List the programs a session has running on the computer now.
+/// WHY      A log says what was started; only the computer knows what is still running.
+///          Ages assume Linux's usual 100 clock ticks a second; Blood has no way to ask.
+///          Known gap: a program that detached itself (nohup, setsid) stops being Claude's
+///          descendant and is not found. Finding it would mean reading environments, which
+///          hold keys.
+/// EFFECTS  std.sys.Fs (reads /proc only)
+namespace lookout.reader
+
+priv const TICKS_PER_S: u64 = 100
+priv const MOST_PROGRAMS: u64 = 20
+
+/// Ports are left empty: `fill_ports` adds them once every session has been walked.
+priv fn programs_of(pid: u64, mut cache: PortCache) -> Vec<lookout.model.Program> needs { std.sys.Fs } {
+    let found = find_programs(pid)
+    if found.is_empty() { return [] }
+    found.sort_by { a, b => a.start.cmp(b.start).then(a.pid.cmp(b.pid)) }
+    let uptime = uptime_s()
+    let out: Vec<lookout.model.Program> = []
+    for f in found {
+        if out.len() >= MOST_PROGRAMS { break }
+        meet_program(mut cache, f.pid, f.start)
+        out.push(lookout.model.Program {
+            pid: f.pid,
+            name: f.name.clone(),
+            age_s: age_s(uptime, f.start),
+            memory_kb: memory_kb(f.pid),
+        })
+    }
+    out
+}
+
+/// Seconds since a start time given in ticks since boot; 0 if the two disagree.
+priv fn age_s(uptime_s: u64, start_ticks: u64) -> u64 {
+    let started = start_ticks / TICKS_PER_S
+    if uptime_s > started { uptime_s - started } else { 0 }
+}
+
+/// Whole seconds since boot, from the "12345.67 999.00" of /proc/uptime.
+priv fn uptime_s() -> u64 needs { std.sys.Fs } {
+    let text = proc_text("/proc/uptime")
+    let whole = text.split(".")
+    if whole.is_empty() { return 0 }
+    std.num.parse_u64(whole[0]) ?? 0
+}
+
+/// Resident memory from the "VmRSS:   1234 kB" line of /proc/<pid>/status.
+priv fn memory_kb(pid: u64) -> u64 needs { std.sys.Fs } {
+    rss_kb(proc_text("/proc/$pid/status"))
+}
+
+priv fn rss_kb(status: str) -> u64 {
+    for line in status.lines() {
+        if !line.starts_with("VmRSS:") { continue }
+        for word in std.text.replace(line, "\t", " ").split(" ") {
+            let n = std.num.parse_u64(word) ?? 0
+            if n != 0 { return n }
+        }
+    }
+    0
+}

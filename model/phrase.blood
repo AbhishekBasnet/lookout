@@ -1,0 +1,125 @@
+/// PURPOSE  Turn a tool call into a plain sentence ("Reading gallery.ts").
+/// WHY      This is what tells a non-technical user what an agent is doing. It is pure so
+///          every sentence can be tested without files.
+/// RULES    Never guess: an unknown tool is named, not explained.
+///          Raw commands, web addresses and search text never go in `plain`.
+/// EFFECTS  none
+/// TO ADD A TOOL  add one line to `phrase_for` and one test in phrase_tests.blood.
+namespace lookout.model
+
+/// The parts of a tool's input we are willing to look at. Missing fields are "".
+pub struct ToolInput {
+    description: str = "",
+    file_path: str = "",
+    // The folder or file a search looks in.
+    path: str = "",
+    pattern: str = "",
+    query: str = "",
+    url: str = "",
+    command: str = "",
+    action: str = "",
+}
+
+priv fn same(text: str) -> Phrase { Phrase { plain: text.clone(), full: text.clone() } }
+
+priv fn with_extra(plain: str, extra: str) -> Phrase {
+    if extra.is_empty() { same(plain) } else { Phrase { plain: plain.clone(), full: "$plain: $extra" } }
+}
+
+pub fn file_name(path: str) -> str {
+    let parts = path.split("/")
+    let name = ""
+    for p in parts { if !p.is_empty() { name = p.clone() } }
+    if name.is_empty() { "a file" } else { name }
+}
+
+priv fn is_test_command(cmd: str) -> bool {
+    for t in ["npm test", "npm run test", "pnpm test", "yarn test", "pytest", "cargo test", "go test", "blood test", "vitest", "jest", "make test"] {
+        if cmd.starts_with(t) || std.text.contains(cmd, "&& $t") { return true }
+    }
+    false
+}
+
+priv fn browser_phrase(tool: str, input: ToolInput) -> Phrase {
+    if tool == "navigate" { return with_extra("Opening a web page", input.url) }
+    if tool == "browser_batch" { return same("Doing several steps in the browser") }
+    if tool == "tabs_create_mcp" { return same("Opening a new browser tab") }
+    if tool == "tabs_close_mcp" { return same("Closing a browser tab") }
+    if tool == "tabs_context_mcp" { return same("Checking which browser tabs are open") }
+    if tool == "form_input" { return same("Filling in a form") }
+    if tool == "get_page_text" || tool == "read_page" { return same("Reading a web page") }
+    if tool == "find" { return with_extra("Looking for something on a page", input.query) }
+    if tool == "computer" && input.action == "screenshot" { return same("Taking a picture of the page") }
+    if tool == "computer" { return same("Using a web page") }
+    if tool == "javascript_tool" { return same("Running a script on a web page") }
+    same("Using the browser")
+}
+
+/// mcp__acme_mail__search_threads -> "Using acme mail: search threads"
+priv fn connector_phrase(tool: str) -> Phrase {
+    let parts = tool.split("__")
+    if parts.len() < 3 { return same("Using a tool called $tool") }
+    let server = std.text.replace(parts[1], "_", " ")
+    let verb = std.text.replace(parts[2], "_", " ")
+    same("Using $server: $verb")
+}
+
+pub fn phrase_for(tool: str, input: ToolInput) -> Phrase {
+    if tool.starts_with(BROWSER_PREFIX) {
+        let short = std.text.replace(tool, BROWSER_PREFIX, "")
+        return browser_phrase(short, input)
+    }
+    if tool.starts_with("mcp__") { return connector_phrase(tool) }
+    let file = file_name(input.file_path)
+    let path = if input.file_path.is_empty() { file.clone() } else { input.file_path.clone() }
+    if tool == "Read" { return Phrase { plain: "Reading $file", full: "Reading $path" } }
+    if tool == "Edit" || tool == "Write" || tool == "NotebookEdit" { return Phrase { plain: "Changing $file", full: "Changing $path" } }
+    if tool == "Grep" || tool == "Glob" { return with_extra("Searching the files", input.pattern) }
+    if tool == "Bash" {
+        if is_test_command(input.command) { return with_extra("Checking the tests", input.command) }
+        let plain = if input.description.is_empty() { "Running a command" } else { "Running a command: ${input.description}" }
+        return Phrase { plain: plain.clone(), full: if input.command.is_empty() { plain } else { input.command.clone() } }
+    }
+    if tool == "WebSearch" { return with_extra("Searching the web", input.query) }
+    if tool == "WebFetch" { return with_extra("Reading a web page", input.url) }
+    if tool == "Agent" || tool == "Task" { return with_extra("Asking a helper", input.description) }
+    if tool == "SendMessage" { return same("Sending a message to a helper") }
+    if tool == "TodoWrite" || tool == "TaskCreate" || tool == "TaskUpdate" || tool == "TaskList" { return same("Updating its to-do list") }
+    if tool == "AskUserQuestion" { return same("Asking you a question") }
+    if tool == "ExitPlanMode" { return same("Showing you its plan") }
+    if tool == "ToolSearch" { return same("Looking for the right tool") }
+    if tool == "SubagentHandback" { return same("Reporting back") }
+    if tool == "TaskStop" { return same("Stopping a background task") }
+    if tool == "Monitor" { return same("Waiting for something to happen") }
+    if tool == "CronCreate" || tool == "CronDelete" { return same("Changing its schedule") }
+    if tool == "ListAgents" { return same("Checking on its helpers") }
+    if tool == "Artifact" { return same("Publishing a page") }
+    if tool == "Skill" { return same("Reading instructions for this kind of job") }
+    same("Using a tool called $tool")
+}
+
+/// "Running a command" becomes "run a command".
+pub fn as_intent(said: str) -> str {
+    let verbs = [
+        ("Running ", "run "), ("Reading ", "read "), ("Changing ", "change "), ("Searching ", "search "),
+        ("Asking ", "ask "), ("Opening ", "open "), ("Using ", "use "), ("Checking ", "check "),
+        ("Sending ", "send "), ("Updating ", "update "), ("Showing ", "show "), ("Looking ", "look "),
+        ("Doing ", "do "), ("Taking ", "take "), ("Closing ", "close "), ("Filling ", "fill "),
+        ("Publishing ", "publish "), ("Stopping ", "stop "), ("Waiting ", "wait "), ("Reporting ", "report "),
+    ]
+    for (doing, to_do) in verbs {
+        if said.starts_with(doing) { return "$to_do${said[doing.len()..said.len()]}" }
+    }
+    said.clone()
+}
+
+/// A refused call never ran, so it must not read as if it had.
+pub fn refused_words(said: str, refusal: Refusal) -> str {
+    match refusal {
+        .NotRefused => said.clone(),
+        .ByPerson => "You didn't let it ${as_intent(said)}",
+        .ByRules => "Was not allowed to ${as_intent(said)}",
+    }
+}
+
+pub const BROWSER_PREFIX: str = "mcp__claude-in-chrome__"

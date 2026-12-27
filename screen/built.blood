@@ -1,0 +1,105 @@
+/// PURPOSE  Keep the rows of the page being read, so that scrolling only picks other rows of them.
+/// WHY      The toolkit draws once for every wheel turn it receives. Making a long page again each
+///          time took longer than the wheel turns took to arrive, and scrolling lagged behind.
+/// RULES    Only ever a copy of what `draw` would make itself: drawing with it and without it must
+///          give the same frame. New data or changed settings must call `forget_built`. Whatever
+///          else a page's rows are made from belongs in `Key`; the scroll position never does.
+/// EFFECTS  none
+namespace lookout.screen
+
+priv struct Built { key: Option<Key>, panes: Vec<Pane> }
+
+/// What can change between two looks and still change rows. `height` is the page body's, so it
+/// covers the window and the notice; `picked` is the helper highlighted, "" for none.
+@derive(Eq)
+priv struct Key {
+    page: u64,
+    pid: u64,
+    helper: str,
+    columns: u64,
+    height: u64,
+    technical: bool,
+    hidden: bool,
+    picked_pid: u64,
+    picked: str,
+    beat: u64,
+}
+
+priv fn no_rows() -> Built { Built { key: .None, panes: [] } }
+
+/// Call when anything a page is made from has changed: a new look, or names hidden or shown.
+priv fn forget_built(mut s: State) { s.built = no_rows() }
+
+/// `None` for the pages that aren't panels: the list, a closed session and the loading screen.
+priv fn key_of(s: State, columns: u64, height: u64) -> Option<Key> {
+    let (page, pid, helper) = match s.page {
+        .Sessions => return .None,
+        .Closed => return .None,
+        .Session { pid } => (1u64, pid, ""),
+        .Helper { pid, id } => (2u64, pid, id.clone()),
+        .Browser => if s.shown is .None { return .None } else { (3u64, 0u64, "") },
+        .Help => (4u64, 0u64, ""),
+    }
+    let (picked_pid, picked) = match s.cursor {
+        .Nothing => (0u64, ""),
+        .Session { pid: _ } => (0u64, ""),
+        .Helper { pid: owner, id } => (owner, id.clone()),
+    }
+    let hidden = match s.privacy { .Open => false, .Hidden => true }
+    .Some(Key { page, pid, helper, columns, height, technical: is_technical(s), hidden, picked_pid, picked, beat: s.beat })
+}
+
+/// The current page's panels, made now. `height` is the page body's; `files` as for
+/// `session_panes`.
+priv fn build_panes(s: State, columns: u64, height: u64, move files: Vec<Line>) -> Vec<Pane> {
+    let width = page_width(columns)
+    let inside = panel_inside(width)
+    match s.page {
+        .Sessions => [],
+        .Closed => [],
+        .Session { pid } => session_panes(s, pid, columns, height, move files),
+        .Helper { pid, id } => [Pane { panel: helper_panel(s, pid, id), lines: helper_lines(s, pid, id, inside), width }],
+        .Browser => if s.shown is .None { [] } else { [Pane { panel: browser_panel(), lines: browser_lines(s, inside), width }] },
+        .Help => [Pane { panel: help_panel(), lines: help_page_lines(s, inside), width }],
+    }
+}
+
+/// Whether the stored panels are the ones that would be made now.
+priv fn is_built(s: State, columns: u64, height: u64) -> bool {
+    let .Some(now) = key_of(s, columns, height) else { return false }
+    if s.built.key is .Some(kept) { kept == now } else { false }
+}
+
+/// Makes the current page's rows ready for a window of this size, unless they already are.
+/// main.blood calls it before every `draw`; `draw` also works without it, only slower.
+pub fn prepare(mut s: State, columns: u64, rows: u64) {
+    if columns < MIN_COLUMNS || rows < MIN_ROWS { return }
+    let height = body_rows(s, columns, rows)
+    if is_built(s, columns, height) { return }
+    let key = key_of(s, columns, height)
+    if key is .None { return }
+    let files = files_to_keep(mut s, key)
+    let panes = build_panes(s, columns, height, move files)
+    s.built = Built { key: move key, panes: move panes }
+}
+
+/// The file list is most of a long page and hardly anything can change it: the look (which
+/// forgets everything), the session and the width. So picking a helper moves its rows over
+/// from the panels about to be replaced; making them again was too slow for the arrows.
+priv fn files_to_keep(mut s: State, next: Option<Key>) -> Vec<Line> {
+    let old = std.mem.replace(mut s.built, no_rows())
+    let out: Vec<Line> = []
+    let .Some(was) = old.key else { return out }
+    let .Some(now) = next else { return out }
+    // Page 2 and up have no file list; page 1 is a session's.
+    if !(was.page == 1 && now.page == 1 && was.pid == now.pid && was.columns == now.columns) { return out }
+    for p in move old.panes {
+        let .Some(at) = p.files_at else { continue }
+        let i = 0u64
+        for l in move p.lines {
+            if i >= at { out.push(move l) }
+            i += 1
+        }
+    }
+    out
+}

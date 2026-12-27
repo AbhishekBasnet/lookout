@@ -1,0 +1,104 @@
+/// PURPOSE  Decide whether a jump is safe, and which tmux screen ("client") to move.
+/// WHY      All the judgement is here, away from running tmux, so tests can set up every
+///          case with an in-memory file system and made-up tmux output.
+/// RULES    Never guess. A pane number only counts if the Claude program really runs inside
+///          that pane: another tmux server reuses the same numbers. If several screens show
+///          Lookout, move one only when it alone had a key or click in the last few seconds;
+///          the request came from a key or click, so it cannot have been any other.
+/// EFFECTS  std.sys.Fs (read only: Claude's session list and /proc)
+namespace lookout.action
+
+/// Formats asked of tmux; the parsers below read exactly these.
+priv const PANE_FORMAT: str = "#{pane_id} #{pane_pid} #{session_id} #{window_id}"
+priv const CLIENT_FORMAT: str = "#{client_activity} #{pane_id} #{session_id} #{window_id} #{client_name}"
+
+/// tmux counts activity in whole seconds.
+priv const RECENT_S: u64 = 3
+
+priv struct Target { pid: u64, pane: str }
+priv struct Pane { id: str, pid: u64, session: str, window: str }
+priv struct Screen { active_s: u64, pane: str, session: str, window: str, name: str }
+
+/// Where Lookout will be, seen from the place we jump to.
+@derive(Copy, Eq, Show)
+priv enum WayBack { OtherSession, OtherWindow, SameWindow }
+
+priv struct Plan { screen: str, pane: str, way_back: WayBack }
+
+/// The session, read afresh: the same program (number and start time), still running.
+priv fn find_target(home: str, pid: u64, proc_start: str) -> Target needs { std.sys.Fs } fails { Refusal } {
+    if proc_start.is_empty() { fail .SessionEnded }
+    let entries: Vec<lookout.reader.Entry> = []
+    try { entries = lookout.reader.list_entries(home)? } catch { std.sys.IoError { .. } => { fail .ListUnreadable } }
+    for e in entries {
+        if e.pid == pid && e.proc_start == proc_start && lookout.reader.is_running(pid, proc_start) {
+            if e.pane.is_empty() { fail .SessionOutsideTmux }
+            return Target { pid, pane: e.pane.clone() }
+        }
+    }
+    fail .SessionEnded
+}
+
+priv fn plan_jump(own_pane: str, target: Target, panes: str, screens: str, now_s: u64) -> Plan needs { std.sys.Fs } fails { Refusal } {
+    let places = places_of(target, parse_panes(panes))?
+    // Only now is the number known to belong to this tmux.
+    if target.pane == own_pane { fail .AlreadyHere }
+    let all = parse_screens(screens)
+    let screen = pick_screen(own_pane, now_s, all)?
+    Plan { screen: screen.name.clone(), pane: target.pane.clone(), way_back: way_back(screen, places) }
+}
+
+/// Every listing of the target pane (a shared window is listed once per session), after
+/// checking that Claude runs inside it.
+priv fn places_of(target: Target, panes: Vec<Pane>) -> Vec<Pane> needs { std.sys.Fs } fails { Refusal } {
+    let places = [p.clone() for p in panes if p.id == target.pane]
+    if places.is_empty() { fail .PaneMissing }
+    if !lookout.reader.runs_inside(target.pid, places[0].pid) { fail .OtherTmux }
+    places
+}
+
+priv fn pick_screen(own_pane: str, now_s: u64, screens: Vec<Screen>) -> Screen fails { Refusal } {
+    let showing = [s.clone() for s in screens if s.pane == own_pane]
+    if showing.is_empty() { fail .NoScreenFound }
+    if showing.len() == 1 { return showing[0].clone() }
+    let recent = [s.clone() for s in showing if s.active_s + RECENT_S >= now_s]
+    if recent.len() != 1 { fail .SeveralScreens }
+    recent[0].clone()
+}
+
+priv fn way_back(screen: Screen, places: Vec<Pane>) -> WayBack {
+    let back = WayBack.OtherSession
+    for p in places {
+        if p.session == screen.session {
+            if p.window == screen.window { return .SameWindow }
+            back = .OtherWindow
+        }
+    }
+    back
+}
+
+priv fn parse_panes(text: str) -> Vec<Pane> {
+    let out: Vec<Pane> = []
+    for line in text.lines() {
+        let f = line.split(" ")
+        if f.len() == 4 && number(f[1]) is .Some(pid) {
+            out.push(Pane { id: f[0].clone(), pid, session: f[2].clone(), window: f[3].clone() })
+        }
+    }
+    out
+}
+
+priv fn parse_screens(text: str) -> Vec<Screen> {
+    let out: Vec<Screen> = []
+    for line in text.lines() {
+        let f = line.split(" ")
+        if f.len() == 5 && number(f[0]) is .Some(active_s) {
+            out.push(Screen { active_s, pane: f[1].clone(), session: f[2].clone(), window: f[3].clone(), name: f[4].clone() })
+        }
+    }
+    out
+}
+
+priv fn number(text: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}

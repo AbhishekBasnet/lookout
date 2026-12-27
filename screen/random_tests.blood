@@ -1,0 +1,70 @@
+namespace lookout.screen
+
+priv fn random_sessions(mut t: std.Tape) -> Vec<lookout.model.Session> {
+    let out: Vec<lookout.model.Session> = []
+    for i in 0..5u64 {
+        if t.pick(3) != 0 {
+            let state = match t.pick(4) { 0 => lookout.model.SessionState.Working, 1 => lookout.model.SessionState.NeedsYou, 2 => lookout.model.SessionState.Resting, _ => lookout.model.SessionState.Unknown }
+            let helpers: Vec<lookout.model.Helper> = []
+            for j in 0..t.pick(4) { if t.pick(2) == 0 { helpers.push(a_helper("h$i-$j", "job $j", .Quiet, "Reading x", false)) } }
+            out.push(a_session(i + 1, "name $i", state, helpers))
+        }
+    }
+    out
+}
+
+/// The cursor and the page only ever name things that are listed.
+priv fn selection_is_valid(s: State) -> bool {
+    let cursor_ok = match s.cursor {
+        .Nothing => sessions_of(s).is_empty(),
+        .Session { pid } => find_session(s, pid) is .Some(_),
+        .Helper { pid, id } => find_session(s, pid) is .Some(x) && find_helper(x, id) is .Some(_),
+    }
+    let page_ok = match s.page {
+        .Sessions => !(s.cursor is .Helper { pid: _, id: _ }),
+        .Session { pid } => find_session(s, pid) is .Some(_) && cursor_pid(s) is .Some(chosen) && chosen == pid,
+        .Closed => true,
+        .Browser => true,
+        .Help => true,
+        .Helper { pid, id } => find_session(s, pid) is .Some(x) && find_helper(x, id) is .Some(_),
+    }
+    cursor_ok && page_ok && s.trail.len() <= 3
+}
+
+test "random keys and snapshots never trap and never lose the selection" (seed: u64, mut t: std.Tape) {
+    let codes = [terminal.KEY_UP, terminal.KEY_DOWN, terminal.KEY_LEFT, terminal.KEY_RIGHT, terminal.KEY_ENTER, terminal.KEY_ESCAPE, 'j', 'k', 'n', 'b', 'd', 'h', '?', 'i', terminal.KEY_PAGE_DOWN]
+    let s = State.new("%99")
+    for _ in 0..80 {
+        match t.pick(6) {
+            0 => update(mut s, .Looked(a_snapshot(random_sessions(mut t)))),
+            1 => update(mut s, .Jumped("")),
+            _ => { key(mut s, codes[t.pick(15)]) },
+        }
+        assert selection_is_valid(s)
+        take_order(mut s)
+    }
+}
+
+/// Drawing needs the native engine, so it has its own seeded run rather than a tape.
+test "random moves at random window sizes always draw within the window" (seed: u64) {
+    let s = State.new("%99")
+    let codes = [terminal.KEY_UP, terminal.KEY_DOWN, terminal.KEY_RIGHT, terminal.KEY_LEFT, terminal.KEY_ENTER, 'n', 'b', 'd', 'h', '?', terminal.KEY_PAGE_DOWN]
+    let roll = seed
+    for turn in 0..60u64 {
+        roll = (roll * 1103515245 + 12345) % 2147483648
+        let pick = roll / 65536
+        if turn % 13 == 0 {
+            let all = usual()
+            let kept: Vec<lookout.model.Session> = []
+            for i in 0..all.len() { if (pick >> i) % 2 == 0 { kept.push(all[i].clone()) } }
+            update(mut s, .Looked(a_snapshot(kept)))
+        }
+        key(mut s, codes[pick % 11])
+        assert selection_is_valid(s)
+        let cols = [60u16, 80, 96, 160][(pick / 10) % 4]
+        let rows = [20u16, 24, 28, 50][(pick / 40) % 4]
+        let drawn = screen_at(s, cols, rows).split("\n")
+        assert drawn.len() <= rows.to_u64()
+        for row in drawn { assert columns_of(row) <= cols.to_u64() }
+    }
+}

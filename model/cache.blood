@@ -1,0 +1,59 @@
+/// PURPOSE  Judge whether Claude's service still has a conversation ready ("the cache"), and
+///          for how much longer.
+/// WHY      The judgement is a set of measured limits, so it sits apart from file reading and
+///          can be tested with nothing but times.
+/// RULES    An estimate: the service doesn't report it. When unsure, use the weaker word.
+///          The counts below were taken from real logs of Claude Code 2.1.332 to 2.1.358.
+/// EFFECTS  none
+namespace lookout.model
+
+/// A working session younger than this is sending requests all the time, so a countdown
+/// would only flicker.
+priv const BUSY_S: u64 = 300
+
+/// Times in seconds after a request. `kept_s` is what Claude Code asks for.
+@derive(Copy)
+priv struct Limits { soon_s: u64, kept_s: u64, cold_s: u64 }
+
+/// One hour: every one of 561 requests sent 1 to 60 minutes after the one before still found
+/// it. All 16 sent after more than 75 minutes, and the only one near 70, did not. Nothing was
+/// seen between 60 and 70, so that stretch is only "probably" cold.
+/// Five minutes: 301 of 301 found it within 5 minutes, a few up to 6, and none after.
+priv fn limits_of(keep: Keep) -> Option<Limits> {
+    match keep {
+        .NotKnown => .None,
+        .FiveMinutes => .Some(Limits { soon_s: 180, kept_s: 300, cold_s: 360 }),
+        .OneHour => .Some(Limits { soon_s: 3000, kept_s: 3600, cold_s: 4200 }),
+    }
+}
+
+/// `f` must come from a log that was found: with none, even "nothing saved" is a guess.
+pub fn cache_state(f: LogFacts, state: SessionState, now_ns: i64) -> CacheState {
+    match f.read {
+        .Unreadable => .NotKnown,
+        .Complete => match f.saved {
+            // A new session, or one just after /clear: that starts a new log.
+            .Nothing => .NothingSaved,
+            .Shortened => .Shortened,
+            .Since { at_ns, keep } => countdown(seconds_between(at_ns, now_ns), keep, state),
+        },
+    }
+}
+
+priv fn countdown(age_s: u64, keep: Keep, state: SessionState) -> CacheState {
+    let limits = if limits_of(keep) is .Some(l) { l } else { return .NotKnown }
+    if age_s >= limits.cold_s { return .Cold { since_s: age_s - limits.kept_s } }
+    if age_s >= limits.kept_s { return .ProbablyCold }
+    if state is .Working && age_s < BUSY_S { return .InUse }
+    let left_s = limits.kept_s - age_s
+    if age_s >= limits.soon_s { .RunningOut { left_s } } else { .Warm { left_s } }
+}
+
+/// The limits only sort conversations into rough sizes: Claude Code was seen to shorten them
+/// by itself at between 163,000 and 299,000 tokens.
+pub fn talk_size(context: u64) -> TalkSize {
+    if context == 0 { return .NotKnown }
+    if context < 50000 { return .Short }
+    if context < 150000 { return .Medium }
+    .Long
+}

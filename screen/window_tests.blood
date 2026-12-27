@@ -1,0 +1,64 @@
+namespace lookout.screen
+
+/// Groups of two-row cards, `sizes` cards in each, with card number `chosen` selected.
+priv fn a_list(sizes: Vec<u64>, chosen: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let n = 0u64
+    for g in 0..sizes.len() {
+        for i in 0..sizes[g] {
+            if !out.is_empty() { out.push(blank()) }
+            if i == 0 {
+                let head = section(" Group $g", "", 30)
+                head.mark = .Heading
+                out.push(head)
+            }
+            n += 1
+            let mark: Mark = if n == chosen { .Selected } else { .Card }
+            out.push(tapped([span("card $n", text_ink())], .Session { pid: n }, mark))
+            out.push(tapped([span("more $n", text_ink())], .Session { pid: n }, mark))
+        }
+    }
+    out
+}
+
+test "a list that fits is shown whole" {
+    let all = a_list([2, 1], 1)
+    assert windowed(all, 30, 20).len() == all.len()
+}
+
+test "the whole selected card is always in the window, at any height" {
+    for height in 5..30u64 {
+        for chosen in 1..16u64 {
+            let rows = windowed(a_list([3, 5, 7], chosen), 30, height)
+            assert rows.len() <= height
+            let n = 0u64
+            for r in rows { if r.mark is .Selected { n += 1 } }
+            assert n == 2
+        }
+    }
+}
+
+test "a scrolled list names its group and counts what is out of sight" {
+    let rows = windowed(a_list([3, 9], 7), 40, 12)
+    let top = text_of(rows[0])
+    assert shows(top, "Group 1") && shows(top, "↑") && shows(top, "more above")
+    assert shows(text_of(rows[rows.len() - 1]), "↓") && shows(text_of(rows[rows.len() - 1]), "more below")
+    let above = 0u64
+    for n in 1..13u64 { if !shown_card(rows, n) && n < 7 { above += 1 } }
+    assert shows(top, "↑ $above more above")
+}
+
+priv fn shown_card(rows: Vec<Line>, n: u64) -> bool {
+    for r in rows { if text_of(r) == "card $n" { return true } }
+    false
+}
+
+test "the window never opens in the middle of a card" {
+    for chosen in 1..16u64 {
+        let rows = windowed(a_list([3, 5, 7], chosen), 30, 13)
+        for r in rows {
+            if text_of(r).starts_with("card") { break }
+            assert !text_of(r).starts_with("more")
+        }
+    }
+}

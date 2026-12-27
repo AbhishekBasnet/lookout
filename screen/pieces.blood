@@ -1,0 +1,41 @@
+/// PURPOSE  Small one-line pieces every page is built from: section rule, state badge,
+///          label and value, key hint.
+/// WHY      Same meaning, same look everywhere. They take plain values, so any page can use them.
+/// EFFECTS  none
+namespace lookout.screen
+
+/// A heading followed by a thin rule, with an optional short fact at the right end.
+///
+/// `section("Helpers", "1 working", 40)` draws
+/// `Helpers ──────────────────── 1 working`
+priv fn section(title: str, note: str, width: u64) -> Line {
+    let end: Vec<Span> = if note.is_empty() { [] } else { [span(" $note", faint_ink())] }
+    let start = clip([strong(title, soft_ink()), span(" ", edge_ink())], width - std.num.min(width, spans_width(end)))
+    let rule = width - std.num.min(width, spans_width(start) + spans_width(end))
+    start.push(span(repeated("─", rule), edge_ink()))
+    for s in end { start.push(s.clone()) }
+    line(clip(start, width))
+}
+
+/// A state as a glyph, a word and a colour. Never show one of them alone.
+priv struct Badge { glyph: str, word: str, ink: tui.Color }
+
+priv fn badge(glyph: str, word: str, ink: tui.Color) -> Badge { Badge { glyph: glyph.clone(), word: word.clone(), ink } }
+
+/// `badge_spans(session_badge(.NeedsYou, 0))` draws `◆ Needs you` in amber.
+/// session_badge and helper_badge are in words.blood.
+priv fn badge_spans(b: Badge) -> Vec<Span> { [strong("${b.glyph} ${b.word}", b.ink)] }
+
+priv const LABEL_WIDTH: u64 = 12
+
+/// A quiet label with its value beside it; values line up when several are stacked.
+///
+/// `fact("Folder", "~/projects/shop", 40)` draws
+/// `Folder      ~/projects/shop`
+priv fn fact(label: str, value: str, width: u64) -> Line {
+    let gap = if columns_of(label) + 1 < LABEL_WIDTH { LABEL_WIDTH - columns_of(label) } else { 2 }
+    line(clip([span("$label${spaces(gap)}", faint_ink()), span(value, text_ink())], width))
+}
+
+/// `key_hint("Enter", "Go")` draws a bright key and a quiet word: `Enter Go`
+priv fn key_hint(key: str, does: str) -> Vec<Span> { [strong(key, press_ink()), span(" $does", soft_ink())] }

@@ -1,0 +1,83 @@
+namespace lookout.reader
+
+priv const SECOND: i64 = 1000000000
+
+/// A session whose only programs are these (pid, age) pairs, met by the cache.
+priv fn ports_look(running: Vec<(u64, u64)>, at_s: i64, mut c: PortCache) -> Vec<lookout.model.Program> needs { std.sys.Fs } {
+    let programs: Vec<lookout.model.Program> = []
+    for (pid, age_s) in running {
+        meet_program(mut c, pid, pid * 10)
+        programs.push(lookout.model.Program { pid, name: "server", age_s })
+    }
+    let sessions: Vec<lookout.model.Session> = [lookout.model.Session {
+        pid: 1,
+        proc_start: "",
+        id: "",
+        name: "",
+        folder: "",
+        state: .Resting,
+        waiting_for: "",
+        state_age_s: 0,
+        pane: "",
+        has_browser: false,
+        log_found: false,
+        facts: lookout.model.LogFacts {},
+        helpers: [],
+        pulse: [],
+        warnings: [],
+        programs,
+    }]
+    fill_ports(mut sessions, at_s * SECOND, mut c)
+    sessions[0].programs.clone()
+}
+
+/// Program `pid` listens on `port`, as /proc shows it.
+priv fn fake_listener(pid: u64, port_hex: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/proc/net")?
+    std.sys.Fs.make_dir_all("/proc/$pid/fdinfo")?
+    std.sys.write_text("/proc/$pid/fdinfo/3", "ino:\t500\n")?
+    std.sys.write_text("/proc/net/tcp", "   0: 0100007F:$port_hex 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 500 1\n")?
+}
+
+test "ports are kept between looks and read again after five seconds" {
+    provide { std.sys.MemFs } {
+        let c = new_port_cache()
+        fake_listener(7, "0BB8")?
+        assert ports_look([(7u64, 10u64)], 100, mut c)[0].ports == [3000u64]
+        fake_listener(7, "0FA0")?
+        assert ports_look([(7u64, 14u64)], 104, mut c)[0].ports == [3000u64]
+        assert ports_look([(7u64, 15u64)], 105, mut c)[0].ports == [4000u64]
+    }
+}
+
+test "a new program waits until the tables were read three seconds ago" {
+    provide { std.sys.MemFs } {
+        let c = new_port_cache()
+        fake_listener(7, "0BB8")?
+        let _ = ports_look([(9u64, 10u64)], 100, mut c)
+        assert ports_look([(7u64, 10u64), (9u64, 11u64)], 101, mut c)[0].ports.is_empty()
+        assert ports_look([(7u64, 12u64), (9u64, 13u64)], 103, mut c)[0].ports == [3000u64]
+    }
+}
+
+test "very young programs are not asked about, and gone ones are forgotten" {
+    provide { std.sys.MemFs } {
+        let c = new_port_cache()
+        fake_listener(7, "0BB8")?
+        assert ports_look([(7u64, 1u64)], 100, mut c)[0].ports.is_empty()
+        assert c.held.len() == 0
+        assert ports_look([(7u64, 2u64)], 101, mut c)[0].ports == [3000u64]
+        assert c.held.len() == 1
+        assert ports_look([], 102, mut c).is_empty()
+        assert c.held.len() == 0
+    }
+}
+
+test "a reused program number does not inherit ports" {
+    provide { std.sys.MemFs } {
+        let c = new_port_cache()
+        c.held.insert(7, KeptPorts { start: 1, ports: [22u64] })
+        c.read_ns = 100 * SECOND
+        assert ports_look([(7u64, 9u64)], 101, mut c)[0].ports.is_empty()
+    }
+}

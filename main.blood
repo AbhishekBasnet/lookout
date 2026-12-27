@@ -1,0 +1,70 @@
+/// PURPOSE  Start Lookout: connect the screen, the background task and the terminal.
+/// WHY      The root is the only place that hands out access to the computer.
+/// RULES    Wiring only. The screen is never made to wait for the background task.
+/// EFFECTS  all host services, the terminal, tasks
+namespace lookout
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+            std.sys.Stdio.eprintln("Lookout is a full-screen app: please start it from a terminal window.")
+            return 1
+        }
+        let home = std.sys.Env.var("HOME") ?? "/"
+        let own_pane = if std.sys.Env.var("TMUX") is .Some(_) { std.sys.Env.var("TMUX_PANE") ?? "" } else { "" }
+        show(home, own_pane)
+    }
+}
+
+priv fn show(home: str, own_pane: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+    let config = tui.RunConfig { title: "Lookout" }
+    let rt = tui.Runtime.new<lookout.model.Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    rt.set_theme(lookout.screen.theme())
+    let state = lookout.screen.State.new(own_pane)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<lookout.model.Msg>(16)
+    defer std.sync.Channel.release(inbox)
+    // Unbounded, so handing over an order never blocks or gets lost.
+    let orders = std.sync.Channel.new<lookout.model.Order>(0)
+    defer std.sync.Channel.release(orders)
+    let sink = inbox.sink()
+    defer std.sync.Sink.release(move sink)
+    let waker = wake.waker()
+    let status = 1i32
+    scope {
+        let watcher = fork { watch(home, own_pane, orders, sink, waker) }
+        status = tui.run(
+            mut rt, mut state, config, wake, inbox,
+            { mut s, mut v =>
+                lookout.screen.prepare(mut s, v.width().to_u64(), v.height().to_u64())
+                lookout.screen.draw(s, mut v)
+            },
+            { mut s, move msg =>
+                lookout.screen.update(mut s, move msg)
+                hand_over(mut s, orders)
+                .Redraw
+            },
+            { mut s, event, _ =>
+                let quit = lookout.screen.on_key(mut s, event) || tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), event)
+                hand_over(mut s, orders)
+                if quit { .Quit } else { .Redraw }
+            },
+        )
+        // Closing both wakes the background task at once, so it can end.
+        std.sync.Channel.close(orders)
+        std.sync.Channel.close(inbox)
+        std.tasks.Task.join_ok(move watcher)
+    }
+    if status == 0 { 0 } else { 1 }
+}
+
+priv fn hand_over(mut state: lookout.screen.State, orders: std.sync.Channel<lookout.model.Order>) {
+    if lookout.screen.take_order(mut state) is .Some(order) {
+        match orders.try_send(order) {
+            .Ok(_) => {},
+            // Only possible while quitting, when there is nobody left to tell.
+            .Err(_) => {},
+        }
+    }
+}

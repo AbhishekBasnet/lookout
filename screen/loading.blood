@@ -1,0 +1,134 @@
+/// PURPOSE  The page shown until the first look: Lookout's name, and how far the reading of
+///          each session's logs has got.
+/// WHY      Long logs take a while to read, and a calm page shows that something is happening.
+/// RULES    The first frame needs no data. No percentage and no time estimate. The bar never
+///          goes back. Amber, green and red mean states, so none is used here.
+/// EFFECTS  none
+namespace lookout.screen
+
+priv const LOADING_SENTENCE: str = "Looking at your Claude sessions…"
+priv const WIDEST_LIST: u64 = 60
+/// A single session may not count for more, so that the sum cannot overflow.
+priv const HEAVIEST: u64 = 1099511627776
+
+/// `update` calls this only before the first look.
+priv fn loading_arrived(mut s: State, move steps: Vec<lookout.model.LoadStep>) {
+    let next = move steps
+    for i in 0..next.len() { next[i].name = clean_text(next[i].name) }
+    s.progress = std.num.max(s.progress, thousandths_read(next))
+    s.loading = move next
+}
+
+/// How much is read, out of 1000, weighed by log size; by count when no size is known.
+priv fn thousandths_read(steps: Vec<lookout.model.LoadStep>) -> u64 {
+    let total = 0u64
+    let read = 0u64
+    for step in steps {
+        let weight = std.num.clamp(step.bytes, 1, HEAVIEST)
+        total += weight
+        if step.done { read += weight }
+    }
+    if total == 0 { 0 } else { read * 1000 / total }
+}
+
+/// The name set large. Every row is the same width, so centring keeps the letters aligned.
+priv fn big_name() -> Vec<Line> {
+    [
+        line([strong("█     █▀▀█  █▀▀█  █ ▄▀  █▀▀█  █  █  ▀▀█▀▀", text_ink())]),
+        line([strong("█     █  █  █  █  █▀▄   █  █  █  █    █  ", text_ink())]),
+        line([strong("▀▀▀▀  ▀▀▀▀  ▀▀▀▀  ▀  ▀  ▀▀▀▀  ▀▀▀▀    ▀  ", text_ink())]),
+    ]
+}
+
+/// "Session N" numbers follow pids, as hide.blood numbers them after the first look.
+priv fn loading_name(s: State, step: lookout.model.LoadStep) -> str {
+    match s.privacy {
+        .Open => step.name.clone(),
+        .Hidden => {
+            let rank = 1u64
+            for other in s.loading { if other.pid < step.pid { rank += 1 } }
+            "Session $rank"
+        },
+    }
+}
+
+priv fn step_row(s: State, at: u64, reading: u64, width: u64) -> Line {
+    let step = s.loading[at].clone()
+    let (glyph, word, ink, name_ink) = if step.done {
+        ("✓", "read", soft_ink(), soft_ink())
+    } else if at == reading {
+        ("▸", "reading", press_ink(), text_ink())
+    } else {
+        ("·", "waiting", faint_ink(), faint_ink())
+    }
+    let name = shorten_name(loading_name(s, step), width - std.num.min(width, 12))
+    let left: Vec<Span> = [strong("$glyph ", ink), span(name, name_ink)]
+    line(spread(left, [span(word, ink)], width))
+}
+
+/// Rows of one width stay in one column when each is centred.
+priv fn loading_line(text: str, ink: tui.Color, width: u64) -> Line {
+    line([span(text, ink), span(spaces(width - std.num.min(width, columns_of(text))), ink)])
+}
+
+/// The bar and the count, then one row per session, at most `room` rows of them. When they do
+/// not all fit, the one being read stays in sight and the last row says how many are left out.
+priv fn progress_rows(s: State, width: u64, room: u64) -> Vec<Line> {
+    let count = s.loading.len()
+    let done = 0u64
+    let reading = count
+    for i in 0..count {
+        if s.loading[i].done { done += 1 } else if reading == count { reading = i }
+    }
+    let bar = Countdown { label: "", words: "", left: s.progress, level: .Plenty }
+    let noun = if count == 1 { "session" } else { "sessions" }
+    let out: Vec<Line> = [blank(), line(countdown_bar(bar, width)), loading_line("$done of $count $noun read", soft_ink(), width), blank()]
+    let shown = if count <= room { count } else if room > 0 { room - 1 } else { 0 }
+    // One read row stays above, so the eye sees what has just been finished.
+    let wanted = if reading > 0 && shown > 1 { reading - 1 } else { reading }
+    let first = std.num.min(wanted, count - shown)
+    for i in first..first + shown { out.push(step_row(s, i, reading, width)) }
+    if shown < count { out.push(loading_line("  and ${count - shown} more", faint_ink(), width)) }
+    out
+}
+
+/// The footer says Q too; this one is for a person who is only looking at the middle.
+priv fn quit_line() -> Line { line([span("Press ", faint_ink()), strong("Q", press_ink()), span(" to quit", faint_ink())]) }
+
+/// The whole page as `height` rows. The name stays put at a fifth of the way down unless the
+/// list needs the room. Short of room, the large name goes first, then the quit line, and only
+/// then are sessions left out.
+priv fn loading_rows(s: State, width: u64, height: u64) -> Vec<Line> {
+    let wide = std.num.min(width - std.num.min(width, 4), WIDEST_LIST)
+    let sentence = one(LOADING_SENTENCE, soft_ink())
+    let count = s.loading.len()
+    // Blank, bar, count and blank come before the list.
+    let listed = if count == 0 { 0 } else { count + 4 }
+    let head: Vec<Line> = [sentence.clone()]
+    let named = big_name()
+    // The quit line takes two rows: a blank one and itself.
+    if named.len() + 2 + listed + 2 <= height && spans_width(named[0].spans) <= width {
+        named.push(blank())
+        named.push(sentence)
+        head = move named
+    }
+    let quitting = head.len() + listed + 2 <= height
+    if count > 0 {
+        let room = height - std.num.min(height, head.len() + 4)
+        append(mut head, progress_rows(s, wide, room))
+    }
+    if quitting {
+        head.push(blank())
+        head.push(quit_line())
+    }
+    let top = std.num.min(height / 5, height - std.num.min(height, head.len()))
+    let out: Vec<Line> = []
+    for _ in 0..top { out.push(blank()) }
+    for row in move head { if out.len() < height { out.push(move row) } }
+    while out.len() < height { out.push(blank()) }
+    out
+}
+
+priv fn paint_loading(mut v: tui.View<lookout.model.Msg>, s: State, width: u64, height: u64) {
+    paint_message(mut v, loading_rows(s, width, height), width, height)
+}

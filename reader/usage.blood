@@ -1,0 +1,55 @@
+/// PURPOSE  Read how many tokens each of Claude's replies used, for sessions and helpers alike.
+/// WHY      Cost depends on details only a single request has (its model, its length), so it is
+///          worked out here, request by request, and not from the totals.
+/// RULES    A message id counts once. Claude repeats a message's usage on every line it writes for
+///          it, so each log remembers every id it has counted. Ids shared between the logs of one
+///          session are taken off in once.blood.
+/// EFFECTS  none
+namespace lookout.reader
+
+/// The ids counted in one log, each with what it added. Kept in Memory and not in LogFacts,
+/// which is copied into every Snapshot.
+priv struct Counted {
+    ids: std.Map<str, lookout.model.Spend>,
+    // Set when `ids` grows or starts again; `rev` then gets a number never used before.
+    changed: bool,
+    rev: u64,
+    // The calls and files of the same log. See visits.blood.
+    acts: Acts,
+}
+
+priv fn no_ids() -> Counted { Counted { ids: std.Map.new<str, lookout.model.Spend>(), changed: true, rev: 0, acts: no_acts() } }
+
+priv fn count_tokens(msg: std.json.Cursor, mut f: lookout.model.LogFacts, mut seen: Counted) fails { std.json.Bad } {
+    let id = msg.str_or("id", "")?
+    if !id.is_empty() && id == f.last_message { return }
+    if msg.opt_field("usage")? is .Some(u) {
+        let spend = lookout.model.spend_of(text_field(msg, "model")?, usage_of(u)?)
+        f.last_message = id.clone()
+        // Without an id there is nothing to tell a repeat by.
+        if !id.is_empty() {
+            if seen.ids.contains(id) { return }
+            seen.ids.insert(id.clone(), spend)
+            seen.changed = true
+        }
+        f.spend = lookout.model.both(f.spend, spend)
+    }
+}
+
+priv fn usage_of(u: std.json.Cursor) -> lookout.model.Usage fails { std.json.Bad } {
+    let stored = u.u64_or("cache_creation_input_tokens", 0)?
+    let long = 0u64
+    if u.opt_field("cache_creation")? is .Some(kinds) { long = std.num.min(stored, kinds.u64_or("ephemeral_1h_input_tokens", 0)?) }
+    let searches = 0u64
+    if u.opt_field("server_tool_use")? is .Some(tools) { searches = tools.u64_or("web_search_requests", 0)? }
+    lookout.model.Usage {
+        fresh: u.u64_or("input_tokens", 0)?,
+        reread: u.u64_or("cache_read_input_tokens", 0)?,
+        stored_short: stored - long,
+        stored_long: long,
+        written: u.u64_or("output_tokens", 0)?,
+        searches,
+        fast: text_field(u, "speed")? == "fast",
+        us_only: text_field(u, "inference_geo")? == "us",
+    }
+}

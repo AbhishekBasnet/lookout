@@ -1,0 +1,124 @@
+/// PURPOSE  Every phrase that depends on state: glyphs, state words, "what it's doing".
+/// WHY      The wording rules are the product, so they sit together.
+/// RULES    A glyph never appears without its word. Quiet is not a fault: never say
+///          "stuck", "stalled" or "crashed". In a session waiting for the user, a call
+///          that has not finished has not run yet, so it reads "Wants to …".
+/// EFFECTS  none
+namespace lookout.screen
+
+/// Working items turn a quarter with each look, once a second, so they need no timer.
+priv fn working_glyph(beat: u64) -> str { ["◐", "◓", "◑", "◒"][beat % 4].clone() }
+
+priv fn session_badge(state: lookout.model.SessionState, beat: u64) -> Badge {
+    match state {
+        .NeedsYou => badge("◆", "Needs you", needs_ink()),
+        .Working => badge(working_glyph(beat), "Working", working_ink()),
+        .Resting => badge("○", "Resting", faint_ink()),
+        .Unknown => badge("◌", "Unknown", faint_ink()),
+    }
+}
+
+priv fn helper_badge(state: lookout.model.HelperState, beat: u64) -> Badge {
+    match state {
+        .Working => badge(working_glyph(beat), "Working", working_ink()),
+        .Quiet => badge("◌", "Quiet", faint_ink()),
+        .Finished => badge("✓", "Finished", soft_ink()),
+        .Stopped => badge("▲", "Stopped", trouble_ink()),
+        .Ended => badge("○", "Ended", faint_ink()),
+    }
+}
+
+/// "Running a command" becomes "Wants to run a command". Anything else, such as the exact
+/// command shown with details on, keeps a colon, as it doesn't read on from "Wants to".
+priv fn wants_words(said: str) -> str {
+    let to_do = lookout.model.as_intent(said)
+    if to_do == said { "Wants to: $said" } else { "Wants to $to_do" }
+}
+
+priv fn unfinished(f: lookout.model.LogFacts) -> bool { f.steps.len() > 0 && !f.steps[f.steps.len() - 1].done }
+
+priv fn waiting_sentence(x: lookout.model.Session) -> str {
+    let words = lookout.model.waiting_words(x.waiting_for)
+    if words == "waiting for your OK" { return "Waiting for your OK" }
+    if words == "has a question for you" { return "Has a question for you" }
+    "Needs you"
+}
+
+/// Says so when the file behind the words could not be read this time.
+priv fn dated(said: str, read: lookout.model.LogRead) -> str {
+    match read {
+        .Complete => said.clone(),
+        .Unreadable => "May be out of date: $said",
+    }
+}
+
+priv fn session_now(x: lookout.model.Session, technical: bool) -> str { dated(session_activity(x, technical), x.facts.read) }
+
+priv fn session_activity(x: lookout.model.Session, technical: bool) -> str {
+    if !x.log_found { return "I can see this session but not its activity" }
+    match x.state {
+        .NeedsYou => if unfinished(x.facts) {
+            wants_words(lookout.model.last_words(x.facts, technical))
+        } else {
+            waiting_sentence(x)
+        },
+        .Working => lookout.model.now_words(x.facts, technical),
+        .Resting => "Last: ${lookout.model.last_words(x.facts, technical)}",
+        .Unknown => "Last seen: ${lookout.model.last_words(x.facts, technical)}",
+    }
+}
+
+priv fn helper_now(h: lookout.model.Helper, owner: lookout.model.SessionState, technical: bool) -> str {
+    dated(helper_activity(h, owner, technical), h.facts.read)
+}
+
+priv fn helper_activity(h: lookout.model.Helper, owner: lookout.model.SessionState, technical: bool) -> str {
+    let asking = owner is .NeedsYou && unfinished(h.facts)
+    let wants = wants_words(lookout.model.last_words(h.facts, technical))
+    let seen = "Last seen: ${lookout.model.last_words(h.facts, technical)}"
+    match h.state {
+        .Working => if asking { wants } else { lookout.model.now_words(h.facts, technical) },
+        .Quiet => if asking { wants } else { seen },
+        .Finished => "Finished",
+        .Stopped => seen,
+        .Ended => "Ended with its session",
+    }
+}
+
+priv fn ago(seconds: u64) -> str { "${lookout.model.age_words(seconds)} ago" }
+
+/// Seconds until the usage limit that stopped this session ends; 0 when none did.
+priv fn limit_left(x: lookout.model.Session, now_ns: i64) -> u64 {
+    let stopped = match x.state { .Resting => true, .Unknown => true, .NeedsYou => false, .Working => false }
+    if stopped { lookout.model.seconds_between(now_ns, x.facts.limit_ends_ns) } else { 0 }
+}
+
+priv fn awaits_helpers(x: lookout.model.Session) -> bool { x.state is .Resting && x.facts.awaited_helpers > 0 }
+
+/// A calm second sentence: how long, and what that means for the reader.
+priv fn state_sentence(x: lookout.model.Session, now_ns: i64) -> str {
+    let age = lookout.model.age_words(x.state_age_s)
+    let pause = limit_left(x, now_ns)
+    if pause > 0 { return "Paused: you've reached your Claude usage limit. It resets in ${lookout.model.age_words(pause)}." }
+    match x.state {
+        .NeedsYou => "It has waited $age. Go to the session to answer.",
+        .Working => "Busy for $age. Nothing for you to do.",
+        .Resting => if awaits_helpers(x) {
+            let n = x.facts.awaited_helpers
+            "Waiting for ${if n == 1 { "1 helper" } else { "$n helpers" }}; it should carry on by itself."
+        } else if asks_something(x) {
+            "Resting for $age. Its last reply ends with a question."
+        } else {
+            "Resting for $age. Ready for your next request."
+        },
+        .Unknown => "I can't tell whether it is busy or resting.",
+    }
+}
+
+priv fn working_helpers(x: lookout.model.Session) -> u64 {
+    let n = 0u64
+    for h in x.helpers { if h.state is .Working { n += 1 } }
+    n
+}
+
+priv fn helper_count_words(n: u64) -> str { if n == 1 { "1 helper working" } else { "$n helpers working" } }

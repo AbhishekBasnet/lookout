@@ -1,0 +1,133 @@
+/// PURPOSE  The list of sessions on the home page: one card each, grouped by state.
+/// WHY      The list is the main thing people read.
+/// RULES    Selection is a blue bar and a lighter card, so it never looks like a state.
+/// EFFECTS  none
+namespace lookout.screen
+
+priv fn tapped(move spans: Vec<Span>, move tap: Tap, mark: Mark) -> Line { Line { spans, tap, mark } }
+
+/// The bar down the left of a card or helper.
+priv fn rail(mark: Mark) -> Span {
+    match mark {
+        .Selected => span("▌", press_ink()),
+        .Card => span(" ", edge_ink()),
+        .Heading => span(" ", edge_ink()),
+        .Plain => span(" ", edge_ink()),
+    }
+}
+
+/// THE PLACE for one short extra on a card, such as "cache 41 min". It is drawn at the right end
+/// of the card's last row above the cost and always stays whole. [] draws nothing.
+priv fn card_extra(x: lookout.model.Session) -> Vec<Span> {
+    let note = cache_note(x)
+    if note.is_empty() { [] } else { [span(note, faint_ink())] }
+}
+
+/// Why a resting session may still be worth opening. Grey words: it isn't a state of its own.
+priv fn resting_reason(x: lookout.model.Session, now_ns: i64) -> str {
+    let pause = limit_left(x, now_ns)
+    if pause > 0 { return "usage limit, back in ${lookout.model.age_words(pause)}" }
+    if awaits_helpers(x) { return "waiting for helpers" }
+    if asks_something(x) { "last reply ends with a question" } else { "" }
+}
+
+/// `top` is the busiest minute of any session, so bars can be compared between cards.
+priv fn session_card(s: State, x: lookout.model.Session, mark: Mark, top: u64, extra: Vec<Span>, width: u64) -> Vec<Line> {
+    let look = session_badge(x.state, s.beat)
+    let tap = Tap.Session { pid: x.pid }
+    let indent = span("   ", text_ink())
+    let age: Vec<Span> = [span("${lookout.model.age_words(x.state_age_s)} ", faint_ink())]
+    let room = width - std.num.min(width, spans_width(age) + 5)
+    let title: Vec<Span> = [rail(mark), strong(" ${look.glyph} ", look.ink), strong(shorten_name(x.name, room), text_ink())]
+    let now: Vec<Span> = [rail(mark), indent.clone(), span(session_now(x, is_technical(s)), now_ink(x.state))]
+    let end = extra.clone()
+    if !end.is_empty() { end.push(span(" ", text_ink())) }
+    let facts = card_facts(x, now_of(s), top, width - std.num.min(width, spans_width(end) + 6))
+    let out: Vec<Line> = [tapped(spread(title, age, width), tap.clone(), mark)]
+    if facts.is_empty() {
+        out.push(tapped(spread(now, end, width), tap.clone(), mark))
+    } else {
+        out.push(tapped(clip(now, width), tap.clone(), mark))
+        let last: Vec<Span> = [rail(mark), indent.clone()]
+        for f in facts { last.push(f.clone()) }
+        out.push(tapped(spread(last, end, width), tap.clone(), mark))
+    }
+    // A row of its own, so that it is there on every card, at every width.
+    let spend = card_spend(x)
+    if !spend.is_empty() { out.push(tapped(clip([rail(mark), indent, span(spend, soft_ink())], width), move tap, mark)) }
+    out
+}
+
+/// What a resting session did last is old news, so it is quieter.
+priv fn now_ink(state: lookout.model.SessionState) -> tui.Color {
+    match state {
+        .NeedsYou => text_ink(),
+        .Working => text_ink(),
+        .Resting => faint_ink(),
+        .Unknown => faint_ink(),
+    }
+}
+
+/// The third row: why to look at a resting session, or recent activity; then as many words as
+/// fit `room`.
+/// [] when nothing happened lately, which makes the cards of idle sessions smaller.
+priv fn card_facts(x: lookout.model.Session, now_ns: i64, top: u64, room: u64) -> Vec<Span> {
+    let reason = resting_reason(x, now_ns)
+    if !reason.is_empty() { return clip([span(reason, soft_ink())], room) }
+    let busy = working_helpers(x)
+    let active = actions_in(x.pulse) > 0
+    if !active && busy == 0 { return [] }
+    let out: Vec<Span> = if active { sparkline(x.pulse, top) } else { [] }
+    let helpers = if busy > 0 { helper_count_words(busy) } else { "" }
+    let words: Vec<str> = []
+    // Without room for both, busy helpers matter more than explaining the bars.
+    if active && (busy == 0 || columns_of(helpers) + 25 <= room) { words.push("last 10 min") }
+    if busy > 0 { words.push(helpers.clone()) }
+    for w in words {
+        let gap = if out.is_empty() { "" } else if w == "last 10 min" { " " } else { " · " }
+        if spans_width(out) + columns_of(gap) + columns_of(w) > room { break }
+        out.push(span("$gap$w", soft_ink()))
+    }
+    out
+}
+
+priv fn mark_of_session(s: State, pid: u64) -> Mark {
+    match s.cursor {
+        .Nothing => .Card,
+        .Session { pid: chosen } => if chosen == pid { .Selected } else { .Card },
+        .Helper { pid: _, id: _ } => .Card,
+    }
+}
+
+priv fn group_heading(state: lookout.model.SessionState, count: u64, width: u64) -> Line {
+    // The margin is part of the first span, which a scrolled list repeats on its top row.
+    let look = session_badge(state, 0)
+    let out = section(" ${look.word}", "$count ", width)
+    out.spans[0].ink = look.ink
+    out.mark = .Heading
+    out
+}
+
+/// `nest` puts the selected session's helpers under it, for the one-column layout.
+priv fn session_list(s: State, width: u64, nest: bool) -> Vec<Line> {
+    let sessions = sessions_of(s)
+    let top = 0u64
+    for x in sessions { top = std.num.max(top, busiest(x.pulse)) }
+    let out = trouble_rows(s, width)
+    let group = 99u64
+    for x in sessions {
+        if !out.is_empty() { out.push(blank()) }
+        if group_of(x.state) != group {
+            group = group_of(x.state)
+            let count = 0u64
+            for other in sessions { if group_of(other.state) == group { count += 1 } }
+            out.push(group_heading(x.state, count, width))
+        }
+        let mark = mark_of_session(s, x.pid)
+        append(mut out, session_card(s, x, mark, top, card_extra(x), width))
+        if nest && cursor_pid(s) is .Some(pid) && pid == x.pid {
+            append(mut out, all_helper_rows(s, x, .Card, "  ", width))
+        }
+    }
+    out
+}

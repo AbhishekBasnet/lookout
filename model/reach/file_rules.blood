@@ -1,0 +1,127 @@
+/// PURPOSE  Rules for programs that work on files: delete, move, copy, edit, change who may use them.
+/// WHY      These are what loses work.
+/// EFFECTS  none
+namespace lookout.model
+
+priv fn file_rule(sh: Shell, run: Run, mut f: Found) -> bool {
+    let args: view [Word] = run.args.view_of()
+    match run.name {
+        "rm" | "rmdir" | "unlink" => {
+            let whole = short(args, 'r') || short(args, 'R') || has(args, "--recursive")
+            let forced = short(args, 'f') || has(args, "--force")
+            f.changes = true
+            for a in operands(args) { delete(mut f, spot_of(sh, a), whole, forced) }
+        },
+        "find" | "fd" => find_rule(sh, run, mut f),
+        "shred" => {
+            for a in operands(args) { delete(mut f, spot_of(sh, a), false, true) }
+            f.danger("Destroys files so they can't be recovered")
+        },
+        "cp" | "install" | "ln" => copy_rule(sh, args, mut f, false),
+        "mv" => copy_rule(sh, args, mut f, true),
+        "tee" => for a in operands(args) { write_to(mut f, spot_of(sh, a), !short(args, 'a')) },
+        "touch" | "mkdir" => for a in operands(args) { write_to(mut f, spot_of(sh, a), false) },
+        "truncate" => {
+            for a in operands(args) { if a.text.contains("/") || a.text.contains(".") { write_to(mut f, spot_of(sh, a), true) } }
+            f.changes = true
+            f.careful("Empties or resizes files")
+        },
+        "sed" | "perl" => {
+            if edits_in_place(run) {
+                let ops = operands(args)
+                // Without -e the first word is the edit, not a file.
+                let from = if has(args, "-e") { 0u64 } else { 1u64 }
+                f.changes = true
+                for i in from..ops.len() { write_to(mut f, spot_of(sh, ops[i]), false) }
+            } else if run.name == "perl" {
+                return false
+            } else {
+                for a in operands(args) { if a.text.contains("/") { look_at(mut f, spot_of(sh, a)) } }
+            }
+        },
+        "sort" => for a in operands(args) { if a.text.contains("/") { look_at(mut f, spot_of(sh, a)) } },
+        "chmod" | "chown" | "chgrp" => owner_rule(sh, run, mut f),
+        // What goes into an archive is read, and may be sent on.
+        "tar" | "zip" => {
+            f.changes = true
+            for a in operands(args) { if a.text.contains("/") || a.text.contains(".") { look_at(mut f, spot_of(sh, a)) } }
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn edits_in_place(run: Run) -> bool {
+    for a in run.args {
+        if a.text.starts_with("--in-place") || a.text.starts_with("-i") { return true }
+        if run.name == "perl" && a.text.starts_with("-p") && a.text.contains("i") { return true }
+    }
+    false
+}
+
+priv fn find_rule(sh: Shell, run: Run, mut f: Found) {
+    let starts: Vec<Word> = []
+    for a in run.args {
+        if a.text.starts_with("-") || a.text == "!" || a.text == "(" { break }
+        starts.push(copy_word(a))
+    }
+    if starts.is_empty() || run.name == "fd" { starts = [Word { text: "." }] }
+    let removes = has(run.args, "-delete")
+    for i in 0..run.args.len() {
+        let t: view str = run.args[i].text
+        if (t == "-exec" || t == "-execdir" || t == "-x") && i + 1 < run.args.len() {
+            let next = base_name(run.args[i + 1].text)
+            if next == "rm" || next == "shred" { removes = true } else if !name_in(next, LOOKS) { f.changes = true }
+        }
+    }
+    for a in starts {
+        let s = spot_of(sh, a)
+        look_at(mut f, s)
+        if !removes { continue }
+        f.changes = true
+        if s.zone == .Temp { if s.top { f.careful("Deletes files in the temporary folder") } }
+        else if s.zone == .Project || s.zone == .ProjectRoot { f.careful("Deletes files it finds by searching") }
+        else { f.danger("Searches outside the project and deletes what it finds") }
+    }
+}
+
+priv fn copy_rule(sh: Shell, args: [Word], mut f: Found, moves: bool) {
+    let ops = operands(args)
+    if ops.is_empty() { return }
+    let into = ""
+    for i in 0..args.len() { if args[i].text == "-t" && i + 1 < args.len() { into = args[i + 1].text.clone() } }
+    let last = if into.is_empty() { ops.len() - 1 } else { ops.len() }
+    for i in 0..last {
+        let s = spot_of(sh, ops[i])
+        look_at(mut f, s)
+        if moves && s.zone != .Temp {
+            if s.startup || s.zone == .System || s.zone == .Home || s.zone == .Root { f.danger("Moves away files the computer or your account needs") }
+            else if s.zone == .InHome || s.zone == .Elsewhere { f.careful("Moves files that are outside the project") }
+        }
+    }
+    let target = if into.is_empty() { copy_word(ops[ops.len() - 1]) } else { Word { text: into } }
+    let s = spot_of(sh, target)
+    if moves && s.zone == .Null { f.danger("Throws files away so they can't be recovered") }
+    write_to(mut f, s, true)
+    f.changes = true
+}
+
+priv fn owner_rule(sh: Shell, run: Run, mut f: Found) {
+    let ops = operands(run.args)
+    let whole = short(run.args, 'R') || has(run.args, "--recursive")
+    let open = false
+    if run.name == "chmod" && !ops.is_empty() { open = name_in(ops[0].text, ["777", "0777", "666", "a+rwx", "ugo+rwx", "o+w", "a+w"]) }
+    f.changes = true
+    for i in 1..ops.len() {
+        let s = spot_of(sh, ops[i])
+        touch_zone(mut f, s.zone)
+        if s.zone == .Temp { continue }
+        if open && whole { f.danger("Lets anyone on the computer change a whole folder") }
+        if s.zone == .System || s.zone == .Root || s.zone == .Device || s.zone == .Home && whole {
+            f.danger("Changes who may use the computer's own folders")
+        }
+        if open && s.startup { f.danger("Lets anyone on the computer change your login keys or startup files") }
+        if open { f.careful("Lets anyone on the computer change these files") }
+        if s.zone == .InHome || s.zone == .Elsewhere || s.zone == .Home { f.careful("Changes who may use files outside the project") }
+    }
+}

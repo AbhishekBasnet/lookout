@@ -1,0 +1,82 @@
+namespace lookout.reader
+
+/// A process in a fake /proc: `sid` is its process session, `args` separated by "|".
+priv fn fake_program(pid: u64, parent: u64, sid: u64, start: u64, args: str, children: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/proc/$pid/task/$pid")?
+    std.sys.write_text("/proc/$pid/stat", "$pid (x) S $parent $pid $sid 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 $start 0 0\n")?
+    std.sys.write_text("/proc/$pid/cmdline", std.text.replace(args, "|", "\u{0}"))?
+    std.sys.write_text("/proc/$pid/comm", "x\n")?
+    std.sys.write_text("/proc/$pid/status", "Name:\tx\nVmRSS:\t  2048 kB\n")?
+    std.sys.write_text("/proc/$pid/task/$pid/children", children)?
+}
+
+priv const WRAPPER: str = "zsh|-c|source /h/.claude/shell-snapshots/s.sh && eval 'x'"
+
+priv fn names(found: Vec<lookout.model.Program>) -> str {
+    let out: Vec<str> = []
+    for p in found { out.push(p.name.clone()) }
+    std.text.join(out, ", ")
+}
+
+test "commands are listed without their shell, and Claude's own plumbing is left out" {
+    provide { std.sys.MemFs } {
+        let cache = new_port_cache()
+        std.sys.Fs.make_dir_all("/proc")?
+        std.sys.write_text("/proc/uptime", "100.50 7.0\n")?
+        fake_program(10, 1, 9, 1, "claude", "11 12 20 ")?
+        // An MCP server stays in Claude's process session.
+        fake_program(11, 10, 9, 100, "node|mcp-server.js", "")?
+        fake_program(12, 10, 12, 100, WRAPPER, "13 14 ")?
+        fake_program(13, 12, 12, 3000, "python3|test.py", "")?
+        fake_program(14, 12, 12, 2000, "python3|server.py", "")?
+        // A command busy inside the shell itself.
+        fake_program(20, 10, 20, 4000, WRAPPER, "")?
+        let found = programs_of(10, mut cache)
+        assert names(found) == "python3 server.py, python3 test.py, shell command"
+        assert found[0].age_s == 80
+        assert found[0].memory_kb == 2048
+    }
+}
+
+test "another Claude is named but not entered" {
+    provide { std.sys.MemFs } {
+        let cache = new_port_cache()
+        fake_program(10, 1, 9, 1, "claude", "12 ")?
+        fake_program(12, 10, 12, 100, WRAPPER, "13 ")?
+        fake_program(13, 12, 12, 200, "claude|-p|private words", "14 ")?
+        fake_program(14, 13, 12, 300, "sleep|9", "")?
+        assert names(programs_of(10, mut cache)) == "claude"
+    }
+}
+
+test "vanished programs, loops and long lists are bounded" {
+    provide { std.sys.MemFs } {
+        let cache = new_port_cache()
+        fake_program(10, 1, 9, 1, "claude", "12 99 ")?
+        assert programs_of(10, mut cache).is_empty()
+        assert programs_of(55, mut cache).is_empty()
+        fake_program(12, 10, 12, 100, "server", "12 ")?
+        assert programs_of(10, mut cache).len() == 16
+        let many = ""
+        for i in 100..130 {
+            many.push("$i ")
+            fake_program(i, 10, i, 500 - i, "sleep|1", "")?
+        }
+        fake_program(10, 1, 9, 1, "claude", many)?
+        let found = programs_of(10, mut cache)
+        assert found.len() == 20
+        assert found[0].pid == 129
+    }
+}
+
+test "without the children files the whole of /proc is scanned" {
+    provide { std.sys.MemFs } {
+        let cache = new_port_cache()
+        for (pid, parent, args) in [(10u64, 1u64, "claude"), (12u64, 10u64, "server")] {
+            std.sys.Fs.make_dir_all("/proc/$pid")?
+            std.sys.write_text("/proc/$pid/stat", "$pid (x) S $parent $pid $pid 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 5 0 0\n")?
+            std.sys.write_text("/proc/$pid/cmdline", args)?
+        }
+        assert names(programs_of(10, mut cache)) == "server"
+    }
+}

@@ -1,0 +1,45 @@
+/// PURPOSE  Note which browser tabs a tool call touches.
+/// WHY      Browser tools name their tab in several ways; log.blood need not know them.
+/// EFFECTS  none
+namespace lookout.reader
+
+priv const KEEP_TAB_USES: u64 = 40
+
+/// A tab number. Claude writes a number; anything else names no tab we can compare.
+priv fn tab_of(input: std.json.Cursor) -> Option<u64> fails { std.json.Bad } {
+    if input.opt_field("tabId")? is .Some(v) {
+        // A negative or fractional number is not a tab either.
+        if v.kind()? is .Number { return try { .Some(v.as_u64()?) } catch { std.json.Bad { .. } => .None } }
+    }
+    .None
+}
+
+/// Tabs named by a browser call, including those inside a browser_batch's `actions`.
+priv fn read_tabs(tool: str, input: std.json.Cursor, id: str, at_ns: i64, who: str, mut f: lookout.model.LogFacts) fails { std.json.Bad } {
+    f.browser_ns = at_ns
+    if tab_of(input)? is .Some(tab) {
+        add_tab(tab, id, at_ns, who, mut f)
+    } else if tool == "${lookout.model.BROWSER_PREFIX}navigate" {
+        f.loose_ns = at_ns
+    }
+    if input.opt_field("actions")? is .Some(list) {
+        let items = list
+        if items.kind()? is .Array {
+            while items.next_elem()? is .Some(a) {
+                if a.opt_field("input")? is .Some(inner) {
+                    if tab_of(inner)? is .Some(tab) {
+                        add_tab(tab, id, at_ns, who, mut f)
+                    } else if a.str_or("name", "")? == "navigate" {
+                        f.loose_ns = at_ns
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn add_tab(tab: u64, id: str, at_ns: i64, who: str, mut f: lookout.model.LogFacts) {
+    for u in f.tab_uses { if u.call_id == id && u.tab == tab { return } }
+    f.tab_uses.push(lookout.model.TabUse { call_id: id.clone(), who: who.clone(), tab, start_ns: at_ns, end_ns: 0 })
+    if f.tab_uses.len() > KEEP_TAB_USES { let _ = f.tab_uses.remove(0) ?? return }
+}

@@ -1,0 +1,240 @@
+/// PURPOSE  Two panels side by side scroll apart: the wheel is for the one under the pointer,
+///          keys are for the lit one.
+/// EFFECTS  none
+namespace lookout.screen
+
+/// At 160 columns the second panel's left border is in this column, 0-based.
+priv const RIGHT_AT: u64 = 81
+
+/// Long on both sides: thirteen helpers and many steps right, many more files left.
+priv fn both_long() -> lookout.model.Session {
+    let x = long_left()
+    for i in 10..22u64 { x.helpers.push(a_helper("h$i", "Job number $i", .Working, "Reading a.txt", false)) }
+    for i in 0..160i64 { x.facts.steps.push(a_step("Step $i", 3000 - i, true)) }
+    x
+}
+
+priv fn two_panels() -> State { sized(both_long(), 160, 50) }
+
+priv fn wheel_at(mut s: State, kind: u8, col: u32) {
+    let _ = on_key(mut s, terminal.Event.Mouse { kind, button: 0, col, row: 10, mods: 0 })
+}
+
+/// The screen cut into what is left of `at` and what is from there on, by columns, not bytes.
+/// The key hints in the last row are left out: they rightly say what the lit panel's keys do.
+priv fn halves(s: State, cols: u16, rows: u16, at: u64) -> (str, str) {
+    let left = ""
+    let right = ""
+    let all = screen_at(s, cols, rows).split("\n")
+    for n in 0..rows.to_u64() - 1 {
+        let row = all[n].clone()
+        let cut = row.len()
+        for i in 0..row.len() {
+            if row.is_char_boundary(i) && columns_of(row[0..i].clone()) >= at {
+                cut = i
+                break
+            }
+        }
+        left.push("${row[0..cut]}\n")
+        right.push("${row[cut..row.len()]}\n")
+    }
+    (left, right)
+}
+
+/// How far panel `i` can be scrolled at the size the page has.
+priv fn limit_of(mut s: State, i: u64) -> u64 {
+    prepare(mut s, s.columns, s.rows)
+    scroll_limit(s.built.panes[i].lines.len(), body_rows(s, s.columns, s.rows))
+}
+
+/// Whether the colour set last before this point is the bright one of the lit border.
+priv fn ends_bright(part: str) -> bool {
+    let codes = part.split("\x1b[")
+    shows(codes[codes.len() - 1], "130;170;255")
+}
+
+/// Which of the two top left corners is drawn bright.
+priv fn bright_corners(s: State) -> (bool, bool) needs { std.test.Asserts } {
+    let app = tui.TestApp.new<lookout.model.Msg>(160, 50)
+    app.draw { mut v => draw(s, mut v) }
+    let parts = app.ansi_str().split("╭")
+    assert parts.len() == 3
+    (ends_bright(parts[0]), ends_bright(parts[1]))
+}
+
+test "a newly opened page has both panels at the top and the right one lit" {
+    let s = two_panels()
+    assert s.scroll == 0 && s.side_scroll == 0 && s.side is .Right
+    let (left, right) = bright_corners(s)
+    assert !left && right
+    key(mut s, terminal.KEY_PAGE_DOWN)
+    key(mut s, terminal.KEY_TAB)
+    key(mut s, terminal.KEY_PAGE_DOWN)
+    key(mut s, terminal.KEY_ESCAPE)
+    key(mut s, terminal.KEY_RIGHT)
+    assert s.page is .Session { pid: 1 } && s.scroll == 0 && s.side_scroll == 0 && s.side is .Right
+}
+
+test "the wheel scrolls by two rows only the panel under the pointer, and lights it" {
+    let s = two_panels()
+    let (left, right) = halves(s, 160, 50, RIGHT_AT)
+    wheel_at(mut s, terminal.MOUSE_SCROLL_DOWN, 100)
+    assert s.side_scroll == 2 && s.scroll == 0 && s.side is .Right
+    let (left_1, right_1) = halves(s, 160, 50, RIGHT_AT)
+    assert left_1 == left && !(right_1 == right)
+    wheel_at(mut s, terminal.MOUSE_SCROLL_DOWN, 5)
+    assert s.scroll == 2 && s.side_scroll == 2 && s.side is .Left
+    let (left_2, right_2) = halves(s, 160, 50, RIGHT_AT)
+    assert !(left_2 == left_1) && right_2 == right_1
+    let (lit_left, lit_right) = bright_corners(s)
+    assert lit_left && !lit_right
+    wheel_at(mut s, terminal.MOUSE_SCROLL_UP, 159)
+    assert s.side_scroll == 0 && s.scroll == 2 && s.side is .Right
+}
+
+test "PgDn, PgUp and Space act only on the lit panel, and Tab switches which" {
+    let s = two_panels()
+    let (left, right) = halves(s, 160, 50, RIGHT_AT)
+    key(mut s, terminal.KEY_PAGE_DOWN)
+    let page = s.side_scroll
+    assert page > 2 && s.scroll == 0
+    let (left_1, right_1) = halves(s, 160, 50, RIGHT_AT)
+    assert left_1 == left && !(right_1 == right)
+    key(mut s, ' ')
+    assert s.side_scroll > page && s.scroll == 0
+    key(mut s, terminal.KEY_PAGE_UP)
+    assert s.side_scroll == page && s.scroll == 0
+    key(mut s, terminal.KEY_TAB)
+    assert s.side is .Left && s.side_scroll == page && s.scroll == 0
+    let (_, right_2) = halves(s, 160, 50, RIGHT_AT)
+    key(mut s, terminal.KEY_PAGE_DOWN)
+    assert s.scroll == page && s.side_scroll == page
+    let (left_3, right_3) = halves(s, 160, 50, RIGHT_AT)
+    assert !(left_3 == left_1) && right_3 == right_2
+    key(mut s, ' ')
+    assert s.scroll > page && s.side_scroll == page
+    key(mut s, terminal.KEY_PAGE_UP)
+    assert s.scroll == page && s.side_scroll == page
+    key(mut s, terminal.KEY_TAB)
+    assert s.side is .Right && s.scroll == page && s.side_scroll == page
+}
+
+test "with the left panel lit the arrows scroll it by one and leave the picked helper alone" {
+    let s = two_panels()
+    key(mut s, terminal.KEY_DOWN)
+    assert s.cursor is .Helper { pid: 1, id } && id == "h1"
+    key(mut s, terminal.KEY_TAB)
+    let down: [u32; 2] = [terminal.KEY_DOWN, 'j']
+    for code in down { key(mut s, code) }
+    assert s.scroll == 2 && s.side_scroll == 0
+    key(mut s, terminal.KEY_UP)
+    assert s.scroll == 1 && s.side_scroll == 0
+    assert s.cursor is .Helper { pid: 1, id } && id == "h1"
+}
+
+test "with the right panel lit the arrows pick helpers, and scroll it when there is no further one" {
+    let s = two_panels()
+    for _ in 0..13 { key(mut s, terminal.KEY_DOWN) }
+    assert s.cursor is .Helper { pid: 1, id } && id == "h21"
+    let was = s.side_scroll
+    key(mut s, terminal.KEY_DOWN)
+    assert s.side_scroll == was + 1 && s.scroll == 0
+    assert s.cursor is .Helper { pid: 1, id } && id == "h21"
+}
+
+test "picking a helper by key scrolls only the right panel, and only as far as needed" {
+    let s = two_panels()
+    key(mut s, terminal.KEY_TAB)
+    key(mut s, terminal.KEY_PAGE_DOWN)
+    key(mut s, terminal.KEY_TAB)
+    let left = s.scroll
+    key(mut s, terminal.KEY_DOWN)
+    // The first helper is in sight already.
+    assert s.side_scroll == 0 && s.scroll == left && chosen_row(s, 160, 50, "Find slow pages")
+    for _ in 0..3 { key(mut s, terminal.KEY_PAGE_DOWN) }
+    let far = s.side_scroll
+    key(mut s, terminal.KEY_DOWN)
+    assert s.side_scroll < far && s.scroll == left && chosen_row(s, 160, 50, "Job number 10")
+    for i in 11..22u64 {
+        key(mut s, terminal.KEY_DOWN)
+        assert s.scroll == left && chosen_row(s, 160, 50, "Job number $i")
+    }
+}
+
+test "F takes the left panel to the files and lights it, then back to its top" {
+    let s = two_panels()
+    key(mut s, terminal.KEY_PAGE_DOWN)
+    let right = s.side_scroll
+    key(mut s, 'f')
+    assert s.scroll > 0 && s.side_scroll == right && s.side is .Left
+    let (left_text, _) = halves(s, 160, 50, RIGHT_AT)
+    assert shows(left_text, "Files and folders")
+    key(mut s, 'f')
+    assert s.scroll == 0 && s.side_scroll == right && s.side is .Left
+}
+
+test "each panel stops at its own end, and more there never moves the other" {
+    // The other way round: here the right panel is the longer one.
+    let many_steps = touched_session()
+    for i in 0..60i64 { many_steps.facts.visits.push(a_visit("/home/ann/work/Garden/pics/p$i.jpg", .Looked, i)) }
+    for i in 0..200i64 { many_steps.facts.steps.push(a_step("Step $i", 3000 - i, true)) }
+    for x in [both_long(), many_steps] {
+        let s = sized(x, 160, 50)
+        let ends = [limit_of(mut s, 0), limit_of(mut s, 1)]
+        assert ends[0] > 0 && ends[1] > 0 && ends[0] != ends[1]
+        for _ in 0..40 { key(mut s, terminal.KEY_PAGE_DOWN) }
+        assert s.side_scroll == ends[1] && s.scroll == 0
+        wheel_at(mut s, terminal.MOUSE_SCROLL_DOWN, 100)
+        key(mut s, ' ')
+        assert s.side_scroll == ends[1] && s.scroll == 0
+        key(mut s, terminal.KEY_TAB)
+        for _ in 0..40 { key(mut s, terminal.KEY_PAGE_DOWN) }
+        assert s.scroll == ends[0] && s.side_scroll == ends[1]
+        wheel_at(mut s, terminal.MOUSE_SCROLL_DOWN, 5)
+        key(mut s, terminal.KEY_DOWN)
+        assert s.scroll == ends[0] && s.side_scroll == ends[1]
+        key(mut s, terminal.KEY_PAGE_UP)
+        assert s.scroll < ends[0] && s.side_scroll == ends[1]
+    }
+}
+
+test "neither scrolling nor Tab makes the kept rows anew" {
+    let s = two_panels()
+    prepare(mut s, 160, 50)
+    let was = s.built.key.clone()
+    assert was is .Some(_)
+    let codes: [u32; 8] = [terminal.KEY_PAGE_DOWN, ' ', terminal.KEY_TAB, terminal.KEY_PAGE_DOWN, terminal.KEY_DOWN, terminal.KEY_UP, terminal.KEY_PAGE_UP, terminal.KEY_TAB]
+    for code in codes {
+        key(mut s, code)
+        prepare(mut s, 160, 50)
+        assert s.built.key == was
+    }
+    for col in [5u32, 100] {
+        wheel_at(mut s, terminal.MOUSE_SCROLL_DOWN, col)
+        prepare(mut s, 160, 50)
+        assert s.built.key == was
+    }
+}
+
+test "after a new look shortens the lists, PgUp moves at once" {
+    let s = two_panels()
+    for _ in 0..40 { key(mut s, terminal.KEY_PAGE_DOWN) }
+    key(mut s, terminal.KEY_TAB)
+    for _ in 0..40 { key(mut s, terminal.KEY_PAGE_DOWN) }
+    let shorter = touched_session()
+    for i in 0..60i64 {
+        shorter.facts.visits.push(a_visit("/home/ann/work/Garden/pics/p$i.jpg", .Looked, i))
+        shorter.facts.steps.push(a_step("Step $i", 3000 - i, true))
+    }
+    update(mut s, .Looked(a_snapshot([shorter])))
+    let step = page_step(s)
+    let end = limit_of(mut s, 0)
+    assert end > 0 && end < s.scroll
+    key(mut s, terminal.KEY_PAGE_UP)
+    assert s.scroll == end - std.num.min(end, step)
+    key(mut s, terminal.KEY_TAB)
+    let side_end = limit_of(mut s, 1)
+    assert side_end > 0 && side_end < s.side_scroll
+    key(mut s, terminal.KEY_PAGE_UP)
+    assert s.side_scroll == side_end - std.num.min(side_end, step)
+}

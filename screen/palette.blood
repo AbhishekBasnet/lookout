@@ -1,0 +1,47 @@
+/// PURPOSE  Every colour in the app, named by what it means, and the toolkit theme.
+/// WHY      One place to change the look. No other file may write a colour value.
+/// RULES    Colour speaks only about state: amber needs you, green is working, red is trouble.
+///          Blue always means "you are here" or "you can press this", never a state.
+///          Everything else is one of three greys: text, soft, faint.
+///          Text is at least 4.5:1 against every surface it is used on (see palette_tests.blood).
+/// EFFECTS  none
+namespace lookout.screen
+
+// Surfaces, darkest to lightest.
+priv fn background() -> tui.Color { tui.Color.hex(0x14161D) }
+priv fn panel_color() -> tui.Color { tui.Color.hex(0x1B1E2A) }
+priv fn selected_color() -> tui.Color { tui.Color.hex(0x2A3048) }
+
+// Words.
+priv fn text_ink() -> tui.Color { tui.Color.hex(0xE8EAF4) }
+priv fn soft_ink() -> tui.Color { tui.Color.hex(0xB0B7D0) }
+priv fn faint_ink() -> tui.Color { tui.Color.hex(0x939BB8) }
+
+// State.
+priv fn needs_ink() -> tui.Color { tui.Color.hex(0xFFB454) }
+priv fn working_ink() -> tui.Color { tui.Color.hex(0x7DD8A0) }
+priv fn trouble_ink() -> tui.Color { tui.Color.hex(0xFF8791) }
+
+// Things you can press, and where you are.
+priv fn press_ink() -> tui.Color { tui.Color.hex(0x82AAFF) }
+
+// Decoration that carries no words: borders, rules, empty tracks.
+priv fn edge_ink() -> tui.Color { tui.Color.hex(0x3D445E) }
+/// Graphs and countdown bars. Muted on purpose: neither the past nor time left is a state.
+priv fn graph_ink() -> tui.Color { tui.Color.hex(0x6C7DB8) }
+
+pub fn theme() -> tui.Theme {
+    let out = tui.Theme.dark(.Truecolor)
+    out.sunken = background()
+    out.base = background()
+    out.raised = panel_color()
+    out.overlay = panel_color()
+    out.selected = selected_color()
+    out.text = tui.InkPen { foreground: text_ink() }
+    out.title = tui.InkPen { foreground: text_ink() }
+    out.quiet = tui.InkPen { foreground: faint_ink() }
+    out.accent = tui.InkPen { foreground: press_ink() }
+    out.border = edge_ink()
+    out.border_focus = press_ink()
+    out
+}

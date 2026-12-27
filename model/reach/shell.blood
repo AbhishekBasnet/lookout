@@ -1,0 +1,169 @@
+/// PURPOSE  Judge a whole command line: each command, its pipes, redirections and what is inside it.
+/// WHY      Some dangers need two commands, such as a download fed straight into a shell.
+/// RULES    Commands inside commands are followed 5 deep, and no further.
+/// EFFECTS  none
+namespace lookout.model
+
+priv const MAX_DEPTH: u64 = 5
+priv const DOWNLOADED: str = "Runs a script downloaded from the internet without looking at it"
+
+/// What has flowed down the current pipeline.
+priv struct Pipe { downloads: bool = false, secret: bool = false, decoded: bool = false, text: str = "" }
+
+priv fn judge_line(mut sh: Shell, line: str, mut f: Found, depth: u64) {
+    if depth > MAX_DEPTH { return }
+    let cmds = split_shell(line)
+    judge_cmds(mut sh, cmds, mut f, depth)
+}
+
+priv fn judge_cmds(mut sh: Shell, cmds: [Cmd], mut f: Found, depth: u64) {
+    let pipe = Pipe {}
+    let defined: Vec<str> = []
+    let saved: Vec<Shell> = []
+    let called = called_names(cmds)
+    let inside = 0u64
+    for i in 0..cmds.len() {
+        // A function that nothing calls only gets written down.
+        if inside > 0 {
+            inside = inside + braces(cmds[i], "{") - std.num.min(inside, braces(cmds[i], "}"))
+            continue
+        }
+        if i > 0 && unused_definition(cmds[i - 1], cmds[i], called) { inside = braces(cmds[i], "{") - std.num.min(braces(cmds[i], "{"), braces(cmds[i], "}")); continue }
+        enter(sh, mut saved, cmds[i].enters)
+        if cmds[i].sep == .Open && !cmds[i].words.is_empty() && defined.len() < 64 {
+            defined.push(cmds[i].words[cmds[i].words.len() - 1].text.clone())
+        }
+        if i > 0 && fork_bomb(cmds[i - 1], cmds[i], defined) { f.danger("Starts copies of itself until the computer freezes") }
+        let part = Found {}
+        judge_cmd(mut sh, cmds[i], mut part, mut pipe, depth)
+        f.merge(part)
+        if cmds[i].sep != .Pipe { pipe = Pipe {} }
+        leave(mut sh, mut saved, cmds[i].leaves)
+    }
+}
+
+/// `f(){ f|f& }`: a function that pipes into itself in the background.
+priv fn fork_bomb(left: Cmd, right: Cmd, defined: [str]) -> bool {
+    if left.sep != .Pipe || right.sep != .Back { return false }
+    if left.words.is_empty() || right.words.is_empty() { return false }
+    let name: view str = right.words[0].text
+    if left.words[left.words.len() - 1].text != name { return false }
+    for d in defined { if d == name { return true } }
+    false
+}
+
+priv fn judge_cmd(mut sh: Shell, c: Cmd, mut f: Found, mut pipe: Pipe, depth: u64) {
+    for sub in c.subs {
+        let inner = sh.inner()
+        judge_line(mut inner, sub, mut f, depth + 1)
+    }
+    let run = unwrap_cmd(c.words)
+    for set in run.sets { assign(mut sh, set, c) }
+    if run.admin {
+        f.touch(.Admin)
+        f.careful("Runs with full control of the computer")
+    }
+    for word in c.ins { look_at(mut f, spot_of(sh, word)) }
+    for out in c.outs {
+        let s = spot_of(sh, out.target)
+        write_to(mut f, s, !out.append)
+    }
+    if !run.name.is_empty() {
+        if runs_fetched(sh, run) { f.danger(DOWNLOADED) }
+        judge_run(mut sh, run, c.body, mut f, depth)
+    }
+    if f.downloads { for out in c.outs { sh.fetch(out.target.text) } }
+    sh.fetch(f.saved)
+    // The two halves of a danger can be a command and its own `$$( )`, or two ends of a pipe.
+    if f.sends && (f.secret || pipe.secret) { f.danger("May send passwords or keys over the internet") }
+    if f.stdin_runs && pipe.downloads { f.danger(DOWNLOADED) }
+    if f.stdin_runs && pipe.decoded { f.danger("Runs hidden code that can't be read beforehand") }
+    if f.stdin_runs && !pipe.text.is_empty() { judge_line(mut sh, pipe.text, mut f, depth + 1) }
+    pipe.downloads = pipe.downloads || f.downloads
+    pipe.secret = pipe.secret || f.secret || dumps_settings(run)
+    pipe.decoded = pipe.decoded || decodes(run)
+    if c.sep == .Pipe { feed(mut pipe, run, c.body) }
+}
+
+/// Text that a shell further down the pipe would run.
+priv fn feed(mut pipe: Pipe, run: Run, body: str) {
+    if (run.name == "echo" || run.name == "printf") && run.args.len() == 1 { pipe.text = run.args[0].text.clone() }
+    if run.name == "cat" && !body.is_empty() { pipe.text = body.clone() }
+}
+
+priv fn decodes(run: Run) -> bool {
+    if run.name == "base64" || run.name == "base32" { return has(run.args, "-d") || has(run.args, "--decode") || has(run.args, "-D") }
+    if run.name == "xxd" { return short(run.args, 'r') }
+    run.name == "openssl" && has(run.args, "-d")
+}
+
+/// `env` and `printenv` alone print every setting, keys included.
+priv fn dumps_settings(run: Run) -> bool {
+    (run.name == "env" || run.name == "printenv") && operands(run.args).is_empty()
+}
+
+priv fn assign(mut sh: Shell, set: Word, c: Cmd) {
+    let t: view str = set.text
+    let eq = 0u64
+    while eq < t.len() && t.byte(eq) != '=' { eq += 1 }
+    if eq >= t.len() { return }
+    let name = t[0..eq].clone()
+    let value = t[(eq + 1)..t.len()].clone()
+    if set.var && !c.subs.is_empty() {
+        sh.set(name, if c.subs[0].starts_with("mktemp") { MADE_TEMP } else { "$$unknown" })
+        return
+    }
+    let full = expand(sh, value)
+    sh.set(name, if full.len() < 512 { full } else { "$$unknown" })
+}
+
+priv fn change_folder(mut sh: Shell, args: [Word]) {
+    let to = first(args)
+    if to.is_empty() {
+        sh.cwd = sh.home.clone()
+        sh.lost = false
+        return
+    }
+    let text = expand(sh, to)
+    if text.contains("$$") || text == "-" || text.len() > 4096 || sh.cwd.len() > 4096 { sh.lost = true; return }
+    if text == "~" || text.starts_with("~/") {
+        sh.cwd = "${sh.home}${text[1..text.len()]}"
+        sh.lost = false
+    } else if text.starts_with("/") {
+        sh.cwd = joined(segments(text))
+        sh.lost = false
+    } else if !sh.lost {
+        sh.cwd = joined(segments("${sh.cwd}/$text"))
+    }
+}
+
+/// Every word that could call a function: a command's name or an argument, as in `trap f EXIT`.
+/// Gathered only for a line that defines one.
+priv fn called_names(cmds: [Cmd]) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let defines = false
+    for i in 0..cmds.len() { if cmds[i].sep == .Open { defines = true } }
+    if !defines { return out }
+    for i in 0..cmds.len() {
+        if cmds[i].sep == .Open { continue }
+        for w in cmds[i].words {
+            if w.text.len() > 64 { continue }
+            for part in w.text.split(" ") { let _ = out.insert(part.clone()) }
+        }
+    }
+    out
+}
+
+priv fn braces(c: Cmd, brace: str) -> u64 {
+    let n = 0u64
+    for w in c.words { if w.text == brace { n += 1 } }
+    n
+}
+
+/// `name() {` where nothing else in the line says `name`.
+priv fn unused_definition(header: Cmd, body: Cmd, called: Set<str>) -> bool {
+    if header.sep != .Open || header.words.is_empty() || body.words.is_empty() { return false }
+    if body.words[0].text != "{" { return false }
+    let name: view str = header.words[header.words.len() - 1].text
+    !called.contains(name.clone())
+}

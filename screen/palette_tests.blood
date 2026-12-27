@@ -1,0 +1,12 @@
+namespace lookout.screen
+
+priv fn contrast(ink: tui.Color, ground: tui.Color) -> f32 { ui.tokens.contrast_ratio(ink.raw() & 0xFFFFFF, ground.raw() & 0xFFFFFF) }
+
+/// 4.5 to 1 is the accessibility guideline for normal text (WCAG AA).
+test "every text colour can be read on every surface" {
+    for ground in [background(), panel_color(), selected_color()] {
+        for ink in [text_ink(), soft_ink(), needs_ink(), working_ink(), trouble_ink(), press_ink(), faint_ink()] { assert contrast(ink, ground) >= 4.5 }
+    }
+    // The needs-you bar is the other way round: dark words on amber.
+    assert contrast(background(), needs_ink()) >= 7.0
+}

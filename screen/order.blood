@@ -1,0 +1,31 @@
+/// PURPOSE  The order of sessions and which of them need the user.
+/// WHY      Home, the banner and the arrow keys must agree on it.
+/// EFFECTS  none
+namespace lookout.screen
+
+priv fn group_of(state: lookout.model.SessionState) -> u64 {
+    match state { .NeedsYou => 0, .Working => 1, .Resting => 2, .Unknown => 3 }
+}
+
+/// Needing the user first (longest waiting on top), then working, then resting.
+priv fn put_in_order(mut sessions: Vec<lookout.model.Session>) {
+    sessions.sort_by { a, b =>
+        let first = group_of(a.state).cmp(group_of(b.state))
+        match first {
+            .Less => .Less,
+            .Greater => .Greater,
+            .Equal => if a.state is .NeedsYou && a.state_age_s != b.state_age_s {
+                b.state_age_s.cmp(a.state_age_s)
+            } else {
+                a.pid.cmp(b.pid)
+            },
+        }
+    }
+}
+
+/// The pids of those waiting for the user, in screen order.
+priv fn needy(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in sessions_of(s) { if x.state is .NeedsYou { out.push(x.pid) } }
+    out
+}

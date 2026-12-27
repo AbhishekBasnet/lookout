@@ -1,0 +1,99 @@
+namespace lookout.reader
+
+priv fn used(id: str, model: str, usage: str) -> str {
+    "{\"type\":\"assistant\",\"message\":{\"id\":\"$id\",\"model\":\"$model\",\"usage\":{$usage},\"content\":[]}}\n"
+}
+
+priv const FULL: str = "\"input_tokens\":10,\"cache_read_input_tokens\":1000,\"cache_creation_input_tokens\":300,\"cache_creation\":{\"ephemeral_1h_input_tokens\":200,\"ephemeral_5m_input_tokens\":100},\"output_tokens\":50,\"speed\":\"standard\",\"inference_geo\":\"global\""
+
+test "every kind of token is read and priced once per message" {
+    let one = used("a", "claude-opus-5-6", FULL)
+    let s = facts_after("$one$one").spend
+    // 10 * 4000 + 1000 * 200 + 100 * 5000 + 200 * 8000 + 50 * 20000
+    assert s == lookout.model.Spend { input: 1310, reread: 1000, written: 50, nanos: 3340000, unpriced: 0 }
+}
+
+test "each request is priced by its own model" {
+    let s = facts_after("${used("a", "claude-opus-5-6", "\"output_tokens\":1")}${used("b", "claude-sonnet-5-6", "\"output_tokens\":1")}${used("c", "new-model", "\"output_tokens\":1")}").spend
+    assert s.written == 3 && s.nanos == 30000 && s.unpriced == 1
+}
+
+test "empty and odd extras don't stop the count" {
+    let extras = "\"output_tokens\":2,\"cache_creation\":null,\"server_tool_use\":null,\"speed\":null,\"inference_geo\":7"
+    assert facts_after(used("a", "claude-opus-5-6", extras)).spend.nanos == 40000
+    // More kept for an hour than was stored at all makes no sense, and must not go below zero.
+    let odd = "\"cache_creation_input_tokens\":5,\"cache_creation\":{\"ephemeral_1h_input_tokens\":9}"
+    assert facts_after(used("a", "claude-opus-5-6", odd)).spend.nanos == 40000
+}
+
+/// One reply that wrote one token. "" leaves the id out.
+priv fn one(id: str) -> str { used(id, "claude-sonnet-5-6", "\"output_tokens\":1") }
+
+test "a message repeated later in its log counts once, and one without an id every time" {
+    assert facts_after("${one("a")}${one("b")}${one("a")}").spend.written == 2
+    assert facts_after("${one("")}${one("")}").spend.written == 2
+}
+
+priv fn put_log(home: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(home)?
+    std.sys.write_text("$home/$name", text)?
+}
+
+/// Reads the session in `home` as a look does: main log first or last, then what is shared.
+/// Returns what the main log adds and then what each helper adds, in the order named.
+priv fn counted(home: str, names: Vec<str>, main_first: bool, mut mem: Memory) -> Vec<u64> needs { std.sys.Fs } {
+    let main = "$home/main"
+    let early = if main_first { facts_of(main, MAIN_SESSION, mut mem).spend.written } else { 0 }
+    let helpers: Vec<lookout.model.Helper> = []
+    let paths: Vec<str> = []
+    for name in names {
+        let facts = facts_of("$home/$name", "a", mut mem)
+        helpers.push(lookout.model.Helper { id: name.clone(), kind: "", job: "", state: .Working, age_s: 0, facts })
+        paths.push("$home/$name")
+    }
+    let out: Vec<u64> = [if main_first { early } else { facts_of(main, MAIN_SESSION, mut mem).spend.written }]
+    count_once(main, paths, mut helpers, mut mem)
+    for h in helpers { out.push(h.facts.spend.written) }
+    out
+}
+
+test "a copy of the main log's message counts for the main session, whichever is read first" {
+    provide { std.sys.MemFs } {
+        put_log("/s", "main", "${one("m")}${one("n")}")?
+        put_log("/s", "fork", "${one("m")}${one("x")}${one("m")}")?
+        for main_first in [true, false] {
+            let mem = Memory.new()
+            assert counted("/s", ["fork"], main_first, mut mem) == [2, 1]
+            // An idle look gives the same answer again.
+            assert counted("/s", ["fork"], main_first, mut mem) == [2, 1]
+        }
+    }
+}
+
+test "a copy held by two helpers counts for the first by path, however they are listed" {
+    provide { std.sys.MemFs } {
+        put_log("/s", "main", one("m"))?
+        put_log("/s", "a", "${one("c")}${one("m")}")?
+        put_log("/s", "b", "${one("c")}${one("own")}")?
+        let mem = Memory.new()
+        assert counted("/s", ["a", "b"], true, mut mem) == [1, 1, 1]
+        let other = Memory.new()
+        assert counted("/s", ["b", "a"], false, mut other) == [1, 1, 1]
+    }
+}
+
+test "a helper or a copy that appears later, and a log that shrinks, are counted afresh" {
+    provide { std.sys.MemFs } {
+        put_log("/s", "main", one("m"))?
+        let mem = Memory.new()
+        assert counted("/s", [], true, mut mem) == [1]
+        put_log("/s", "b", "${one("c")}${one("d")}")?
+        assert counted("/s", ["b"], true, mut mem) == [1, 2]
+        put_log("/s", "a", "${one("c")}${one("m")}")?
+        assert counted("/s", ["a", "b"], true, mut mem) == [1, 1, 1]
+        put_log("/s", "main", "${one("m")}${one("d")}")?
+        assert counted("/s", ["a", "b"], true, mut mem) == [2, 1, 0]
+        put_log("/s", "main", one("z"))?
+        assert counted("/s", ["a", "b"], true, mut mem) == [1, 2, 1]
+    }
+}

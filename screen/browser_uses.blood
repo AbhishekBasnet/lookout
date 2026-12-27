@@ -1,0 +1,39 @@
+/// PURPOSE  Gather who used which browser tab recently.
+/// WHY      Turning per-log calls into one short list is logic, apart from its drawing.
+/// EFFECTS  none
+namespace lookout.screen
+
+priv const RECENT_S: u64 = 600
+
+priv struct TabVisit { session: str, who: str, tab: u64, age_s: u64 }
+
+/// One entry per session, user and tab, newest first.
+priv fn recent_visits(sessions: Vec<lookout.model.Session>, now_ns: i64) -> Vec<TabVisit> {
+    let out: Vec<TabVisit> = []
+    for x in sessions {
+        let uses = x.facts.tab_uses.clone()
+        for h in x.helpers { for u in h.facts.tab_uses { uses.push(u.clone()) } }
+        for u in uses {
+            let age_s = lookout.model.seconds_between(u.start_ns, now_ns)
+            if age_s < RECENT_S { note_visit(mut out, TabVisit { session: x.name.clone(), who: u.who.clone(), tab: u.tab, age_s }) }
+        }
+    }
+    out.sort_by { a, b => a.age_s.cmp(b.age_s) }
+    out
+}
+
+priv fn note_visit(mut out: Vec<TabVisit>, move visit: TabVisit) {
+    for i in 0..out.len() {
+        if out[i].tab == visit.tab && out[i].who == visit.who && out[i].session == visit.session {
+            if visit.age_s < out[i].age_s { out[i] = move visit }
+            return
+        }
+    }
+    out.push(move visit)
+}
+
+priv fn warning_count(sessions: Vec<lookout.model.Session>) -> u64 {
+    let n = 0u64
+    for x in sessions { n += x.warnings.len() }
+    n
+}

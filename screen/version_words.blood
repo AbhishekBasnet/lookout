@@ -1,0 +1,138 @@
+/// PURPOSE  Say whether Lookout was tested with this Claude Code, and what still works.
+/// WHY      After an update a page could be wrong without looking wrong.
+/// RULES    Only an untested version warns. "works" speaks for one thing in the open
+///          sessions, never for all of Lookout. The release notes are marked as Claude Code's
+///          words. Red is for a check that failed; nothing here is amber or green.
+/// EFFECTS  none
+namespace lookout.screen
+
+priv fn version_arrived(mut s: State, move report: lookout.model.VersionReport) {
+    let fresh = move report
+    clean_versions(mut fresh)
+    s.versions = move fresh
+    forget_built(mut s)
+}
+
+priv fn some_broken(report: lookout.model.VersionReport) -> bool {
+    for c in report.checks {
+        match c.proof {
+            .Broken => return true,
+            .Works => {},
+            .NotSeen => {},
+        }
+    }
+    false
+}
+
+priv fn none_seen(checks: Vec<lookout.model.Check>) -> bool {
+    for c in checks {
+        match c.proof {
+            .Works => return false,
+            .Broken => return false,
+            .NotSeen => {},
+        }
+    }
+    true
+}
+
+/// The short warning for the second row, "" when there is nothing to warn about.
+priv fn version_warning(s: State) -> str {
+    let v = s.versions.installed.clone()
+    match s.versions.standing {
+        .NotKnown => "",
+        .Tested => "",
+        .OneBefore => "",
+        .Newer => if some_broken(s.versions) { "Claude Code $v is new, and some things here may be wrong · ? Help" } else { "Claude Code $v is newer than Lookout was tested with · ? Help" },
+        .Older => "Claude Code $v is older than Lookout supports · ? Help",
+    }
+}
+
+/// The same for a window too narrow for the whole sentence, so the number isn't cut off.
+priv fn narrow_version_warning(s: State) -> str {
+    let v = s.versions.installed.clone()
+    match s.versions.standing {
+        .NotKnown => "",
+        .Tested => "",
+        .OneBefore => "",
+        .Newer => if some_broken(s.versions) { "Claude Code $v: may be wrong · ? Help" } else { "Claude Code $v is not tested · ? Help" },
+        .Older => "Claude Code $v is too old · ? Help",
+    }
+}
+
+/// Glyph and colour of the warning.
+priv fn version_mark(s: State) -> (str, tui.Color) {
+    if some_broken(s.versions) { ("▲ ", trouble_ink()) } else { ("△ ", soft_ink()) }
+}
+
+/// The section on the Help page.
+priv fn version_section(s: State, width: u64) -> Vec<Line> {
+    let installed = if s.versions.installed.is_empty() { "not known" } else { s.versions.installed.clone() }
+    let out: Vec<Line> = [
+        blank(),
+        section("Claude Code version", "", width),
+        fact("In use", installed, width),
+        fact("Tested", "${lookout.model.TESTED} and ${lookout.model.TESTED_BEFORE}", width),
+    ]
+    match s.versions.standing {
+        .NotKnown => {},
+        .Tested => append(mut out, wrapped("This fits what Lookout was tested with.", text_ink(), 0, width)),
+        .OneBefore => append(mut out, wrapped("This fits what Lookout was tested with.", text_ink(), 0, width)),
+        .Newer => append(mut out, untested_lines(s.versions, "newer than Lookout was tested with", "If something looks wrong, a newer Lookout may be needed.", width)),
+        .Older => append(mut out, untested_lines(s.versions, "older than Lookout supports", "Updating Claude Code helps. A session opened before an update keeps the old version until you restart it.", width)),
+    }
+    out.push(blank())
+    out
+}
+
+priv fn untested_lines(report: lookout.model.VersionReport, how: str, advice: str, width: u64) -> Vec<Line> {
+    let out = wrapped("This version is $how. Nothing is harmed: Lookout only reads Claude's files. Some numbers or states may be wrong.", text_ink(), 0, width)
+    append(mut out, check_lines(report.checks, width))
+    // An older version has no newer notes to show, so their absence isn't news.
+    let older = match report.standing { .Older => true, .Newer => false, .NotKnown => false, .Tested => false, .OneBefore => false }
+    if !older || report.notes.total > 0 { append(mut out, note_lines(report.notes, width)) }
+    out.push(blank())
+    append(mut out, wrapped(advice, text_ink(), 0, width))
+    out
+}
+
+priv fn check_lines(checks: Vec<lookout.model.Check>, width: u64) -> Vec<Line> {
+    if checks.is_empty() { return [] }
+    let out: Vec<Line> = [blank(), section("Checked by itself", "", width)]
+    append(mut out, wrapped("Judged from the open sessions only.", faint_ink(), 0, width))
+    // A change that breaks everything also hides which version a log is from, and looks like this.
+    if none_seen(checks) {
+        append(mut out, wrapped("Nothing could be checked yet. That is normal until a session opened with this version has done some work. If it stays like this, Lookout can't read this version.", text_ink(), 0, width))
+    }
+    for c in checks {
+        let (mark, ink) = match c.proof {
+            .Works => ("✓ works", soft_ink()),
+            .NotSeen => ("· not seen yet", faint_ink()),
+            .Broken => ("▲ may be wrong", trouble_ink()),
+        }
+        append(mut out, help_entry(mark, ink, c.what, width))
+    }
+    out
+}
+
+priv fn note_lines(notes: lookout.model.Notes, width: u64) -> Vec<Line> {
+    let out: Vec<Line> = [blank(), section("What changed in Claude Code", "", width)]
+    let count = if notes.total == 1 { "1 change." } else { "${notes.total} changes." }
+    let said = if !notes.found {
+        "The release notes for this version aren't on this computer yet."
+    } else if !notes.lines.is_empty() {
+        let these = if notes.lines.len() == 1 { "This one may touch" } else { "These may touch" }
+        "$count $these what Lookout reads, in Claude Code's own words:"
+    } else if notes.total == 1 {
+        "$count It doesn't seem to touch what Lookout reads."
+    } else {
+        "$count None seems to touch what Lookout reads."
+    }
+    append(mut out, wrapped(said, text_ink(), 0, width))
+    if !notes.found { return out }
+    for said_there in notes.lines {
+        let rows = wrapped(said_there, soft_ink(), 2, width)
+        if rows.len() > 0 { rows[0].spans[0] = span("• ", faint_ink()) }
+        append(mut out, move rows)
+    }
+    out
+}

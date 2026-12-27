@@ -1,0 +1,130 @@
+/// PURPOSE  Say which part of the computer a full path is in.
+/// WHY      Deleting in a temporary folder and deleting in your home folder are not the same.
+/// RULES    Temporary folders count as part of the project: nothing there is missed.
+/// EFFECTS  none
+/// TO ADD A FOLDER OR FILE NAME  add it to one of the lists below.
+namespace lookout.model
+
+@derive(Copy, Eq, Show)
+priv enum Zone { Null, Temp, Project, ProjectRoot, Home, InHome, Elsewhere, Root, System, Device, Unknown }
+
+/// `wild`: has `*` or `?`. `build`: leftovers a build can make again.
+/// `secret`: holds passwords or keys. `startup`: runs by itself or lets people log in.
+@derive(Copy)
+priv struct Spot { zone: Zone, top: bool = false, wild: bool = false, build: bool = false, secret: bool = false, startup: bool = false }
+
+priv struct Var { name: str, value: str }
+
+/// Where the command runs. `cwd` follows `cd`.
+/// `fetched`: files this command line downloaded, so running one can be noticed.
+pub struct Shell { folder: str, project: str, home: str, cwd: str, lost: bool = false, vars: Vec<Var> = [], fetched: Vec<str> = [] }
+
+priv fn shell_in(folder: str) -> Shell {
+    let parts = segments(folder)
+    let home = "/home/~"
+    if parts.len() >= 2 && (parts[0] == "home" || parts[0] == "Users") { home = "/${parts[0]}/${parts[1]}" }
+    if parts.len() >= 1 && parts[0] == "root" { home = "/root" }
+    Shell { folder: folder.clone(), project: joined(parts), home, cwd: folder.clone() }
+}
+
+/// The parts of a path, with `.` and `..` worked through. They are views into `path`:
+/// this runs for every argument of every command, so it copies nothing.
+priv fn segments(path: str) -> Vec<view str> {
+    let out: Vec<view str> = Vec.with_capacity(8)
+    let start = 0u64
+    for i in 0..=path.len() {
+        if i < path.len() && path.byte(i) != '/' { continue }
+        let p: view str = path[start..i]
+        start = i + 1
+        if p.is_empty() || p == "." { continue }
+        if p == ".." {
+            if !out.is_empty() { let _ = out.pop() ?? "" }
+        } else {
+            out.push(p)
+        }
+    }
+    out
+}
+
+priv fn name_in(name: str, list: [str]) -> bool {
+    for x in list { if x == name { return true } }
+    false
+}
+
+priv const TEMP: [str; 6] = ["/tmp", "/var/tmp", "/private/tmp", "/var/folders", "/private/var/folders", "/dev/shm"]
+priv const SYSTEM: [str; 14] = ["etc", "usr", "var", "boot", "bin", "sbin", "lib", "lib64", "sys", "proc", "System", "Library", "private", "efi"]
+priv const BUILT: [str; 18] = ["node_modules", "target", "build", "dist", "out", "__pycache__", ".cache", ".next", ".pytest_cache", ".mypy_cache", ".ruff_cache", "coverage", ".turbo", ".parcel-cache", ".gradle", "DerivedData", ".venv", "venv"]
+priv const DISKS: [str; 11] = ["sd", "hd", "vd", "xvd", "nvme", "mmcblk", "disk", "rdisk", "mapper", "md", "dm-"]
+priv const STARTUP: [str; 8] = [".bashrc", ".zshrc", ".profile", ".bash_profile", ".zprofile", ".zshenv", ".bash_login", "config.fish"]
+priv const SECRETS: [str; 12] = ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "credentials", "credentials.json", ".credentials.json", ".netrc", ".git-credentials", ".pypirc", "shadow", ".npmrc"]
+
+priv fn is_secret(parts: [view str]) -> bool {
+    if parts.is_empty() { return false }
+    let name: view str = parts[parts.len() - 1]
+    if name.ends_with(".pub") || name == "known_hosts" || name == "config" { return false }
+    if name.contains("public") || name.contains("cert") || name.contains("chain") { return false }
+    // Everything else in these folders is a key.
+    for p in parts { if p == ".ssh" || p == ".gnupg" { return true } }
+    if name == ".env" || name == ".envrc" { return true }
+    if name.starts_with(".env.") { return !(name.ends_with("example") || name.ends_with("sample") || name.ends_with("template")) }
+    name_in(name, SECRETS) || name.ends_with(".pem") || name.ends_with(".key")
+}
+
+priv fn is_startup(parts: [view str]) -> bool {
+    if parts.is_empty() { return false }
+    if name_in(parts[parts.len() - 1], STARTUP) { return true }
+    for p in parts { if p == ".ssh" || p == "autostart" || p == "LaunchAgents" || p == "LaunchDaemons" || p == "systemd" { return true } }
+    false
+}
+
+priv fn is_built(parts: [view str]) -> bool {
+    for p in parts {
+        if name_in(p, BUILT) { return true }
+        if p.ends_with(".egg-info") || p.ends_with(".pyc") || p.ends_with(".o") || p.ends_with(".log") || p.ends_with(".tmp") { return true }
+    }
+    false
+}
+
+priv fn joined(parts: [view str]) -> str {
+    let out = ""
+    for p in parts {
+        out.push("/")
+        out.push(p)
+    }
+    if out.is_empty() { "/" } else { out }
+}
+
+priv fn within(path: str, dir: str) -> bool {
+    path.len() > dir.len() && path.starts_with(dir) && path.byte(dir.len()) == '/'
+}
+
+/// A whole temporary folder, or everything in one.
+priv fn is_temp_top(parts: [view str]) -> bool {
+    let n = parts.len()
+    if n > 0 && parts[n - 1] == "*" { n -= 1 }
+    let path = joined(parts[0..n])
+    name_in(path, TEMP)
+}
+
+priv fn zone_of(sh: Shell, parts: [view str]) -> Zone {
+    let path = joined(parts)
+    if parts.is_empty() { return .Root }
+    for t in TEMP { if path == t || within(path, t) { return .Temp } }
+    if parts[0] == "dev" {
+        if parts.len() < 2 { return .Device }
+        for d in DISKS { if parts[1].starts_with(d) { return .Device } }
+        // `/dev/tcp/…` is the shell's way to open a connection, not a device.
+        return if name_in(parts[1], ["null", "zero", "stdout", "stderr", "stdin", "tty", "fd", "random", "urandom", "tcp", "udp", "pts", "ptmx", "full"]) { .Null } else { .Device }
+    }
+    let project: view str = sh.project
+    if project != "/" && project != sh.home {
+        if path == project { return .ProjectRoot }
+        if within(path, project) { return .Project }
+    }
+    if path == sh.home { return .Home }
+    if within(path, sh.home) { return .InHome }
+    if parts[0] == "home" || parts[0] == "Users" { return if parts.len() <= 2 { .Home } else { .InHome } }
+    if parts[0] == "root" { return if parts.len() == 1 { .Home } else { .InHome } }
+    if name_in(parts[0], SYSTEM) { return .System }
+    .Elsewhere
+}

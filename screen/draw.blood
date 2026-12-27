@@ -1,0 +1,111 @@
+/// PURPOSE  Draw one whole frame: header, needs-you bar, the current page, notice, key hints.
+/// WHY      The top of the screen's call tree; read it to find any page.
+/// RULES    Repeatable: it only reads `State`.
+/// EFFECTS  none
+namespace lookout.screen
+
+priv const MIN_COLUMNS: u64 = 80
+priv const MIN_ROWS: u64 = 24
+priv const WIDE_COLUMNS: u64 = 96
+priv const WIDE_ROWS: u64 = 28
+/// Header, needs-you bar and key hints; the notice adds one row or more.
+priv const FIXED_ROWS: u64 = 3
+/// Longer lines are hard to read, so pages of text stop growing here and are centred.
+priv const WIDEST_PAGE: u64 = 110
+
+pub fn draw(s: State, mut v: tui.View<lookout.model.Msg>) {
+    let width = v.width().to_u64()
+    let height = v.height().to_u64()
+    s.drawn.store(width * 65536 + height, std.sync.Ordering.Relaxed)
+    v.col(tui.Box { width: .Fill, height: .Fill, background: background() }) { mut v =>
+        if width < MIN_COLUMNS || height < MIN_ROWS {
+            paint_too_small(mut v, s, width)
+        } else {
+            paint_header(mut v, s, width)
+            paint_banner(mut v, s, width)
+            if breathing_rows(height) > 0 { paint_line(mut v, blank(), width, background()) }
+            paint_body(mut v, s, width, body_rows(s, width, height))
+            paint_notice(mut v, s, width)
+            paint_footer(mut v, s, width)
+        }
+    }
+}
+
+/// An empty row under the needs-you bar, when there is room to spare.
+priv fn breathing_rows(height: u64) -> u64 { if height >= WIDE_ROWS { 1 } else { 0 } }
+
+priv fn body_rows(s: State, width: u64, height: u64) -> u64 { height - FIXED_ROWS - breathing_rows(height) - notice_rows(s, width).len() }
+
+/// The panel width of every page except the session list.
+priv fn page_width(columns: u64) -> u64 { std.num.min(columns - 2, WIDEST_PAGE) }
+
+priv fn paint_too_small(mut v: tui.View<lookout.model.Msg>, s: State, width: u64) {
+    let rows: Vec<Line> = wrapped("Make this window a little bigger (at least 80 by 24).", text_ink(), 1, width)
+    let waiting = needy(s).len()
+    if waiting > 0 {
+        let words = if waiting == 1 { "◆ 1 session needs you." } else { "◆ $waiting sessions need you." }
+        append(mut rows, wrapped(words, needs_ink(), 1, width))
+    }
+    append(mut rows, wrapped("Press Q to quit.", faint_ink(), 1, width))
+    for r in rows { paint_line(mut v, r, width, background()) }
+}
+
+/// A few words in the middle of an otherwise empty page.
+priv fn paint_message(mut v: tui.View<lookout.model.Msg>, rows: Vec<Line>, width: u64, height: u64) {
+    let above = (height - std.num.min(height, rows.len())) / 2
+    for _ in 0..above { paint_line(mut v, blank(), width, background()) }
+    for r in rows {
+        let left = (width - std.num.min(width, spans_width(r.spans))) / 2
+        let spans: Vec<Span> = [span(spaces(left), text_ink())]
+        for s in r.spans { spans.push(s.clone()) }
+        paint_line(mut v, line(spans), width, background())
+    }
+    v.spacer(.Fill, .Fill)
+}
+
+/// Do not claim nothing is open when the list itself could not be read.
+priv fn nothing_open(s: State, width: u64) -> Vec<Line> {
+    let trouble = trouble_rows(s, std.num.min(width - 4, 90))
+    if !trouble.is_empty() { return trouble }
+    [
+        line([strong("No Claude sessions are open", text_ink())]),
+        blank(),
+        one("Open a terminal, type claude, and it will appear here.", soft_ink()),
+    ]
+}
+
+priv fn paint_body(mut v: tui.View<lookout.model.Msg>, s: State, width: u64, height: u64) {
+    match s.page {
+        .Browser => if s.shown is .None { paint_loading(mut v, s, width, height) } else { paint_pages(mut v, s, width, height) },
+        .Help => paint_pages(mut v, s, width, height),
+        .Helper { pid: _, id: _ } => paint_pages(mut v, s, width, height),
+        .Session { pid: _ } => paint_pages(mut v, s, width, height),
+        .Sessions => paint_sessions(mut v, s, width, height),
+        .Closed => paint_message(mut v, closed_lines(s), width, height),
+    }
+}
+
+/// From the rows `prepare` kept when they are still right, or else made here.
+priv fn paint_pages(mut v: tui.View<lookout.model.Msg>, s: State, width: u64, height: u64) {
+    if is_built(s, width, height) {
+        paint_panes(mut v, s, s.built.panes, width, height)
+    } else {
+        paint_panes(mut v, s, build_panes(s, width, height, []), width, height)
+    }
+}
+
+priv fn paint_sessions(mut v: tui.View<lookout.model.Msg>, s: State, width: u64, height: u64) {
+    let wide = width >= WIDE_COLUMNS && v.height().to_u64() >= WIDE_ROWS
+    let .Some(snap) = s.shown else { return paint_loading(mut v, s, width, height) }
+    if snap.sessions.is_empty() { return paint_message(mut v, nothing_open(s, width), width, height) }
+    let inside = width - 2
+    let left = if wide { std.num.clamp(inside * 45 / 100, 50, 66) } else { inside }
+    v.row(tui.Box { width: .Fill, height: .Fixed(height.to_u16()), padding: tui.Insets.x(1), gap: 2 }) { mut v =>
+        paint_rows(mut v, windowed(session_list(s, left, !wide), left, height), left, height)
+        if wide && cursor_pid(s) is .Some(pid) && find_session(s, pid) is .Some(x) {
+            let right = inside - left - 2
+            let rows = detail_lines(s, x, panel_inside(right), height - 2)
+            paint_panel(mut v, detail_panel(s, x), rows, right, height, first_visible(rows, height - 2))
+        }
+    }
+}

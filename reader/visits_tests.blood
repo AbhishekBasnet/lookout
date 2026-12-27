@@ -1,0 +1,103 @@
+namespace lookout.reader
+
+priv fn place(path: str, touch: lookout.model.Touch) -> lookout.model.Place { lookout.model.Place { path: path.clone(), touch } }
+
+priv fn call_on(id: str, at_ns: i64, move places: Vec<lookout.model.Place>, partial: bool, mut acts: Acts) {
+    wait_for_result(id, at_ns, places, partial, mut acts)
+    acts.answered.push(id.clone())
+}
+
+priv fn listed(f: lookout.model.LogFacts) -> str {
+    let out = ""
+    for v in f.visits { out.push("${v.path}:${strength(v.touch)}x${v.times}@${v.at_ns} ") }
+    out
+}
+
+test "each path once, strongest touch, newest time, last used last" {
+    let f = lookout.model.LogFacts {}
+    let acts = no_acts()
+    call_on("1", 5, [place("/a", .Changed), place("/b", .Looked)], false, mut acts)
+    call_on("2", 9, [place("/a", .Looked), place("/a", .Looked)], false, mut acts)
+    settle(mut acts)
+    publish_visits(mut f, mut acts)
+    assert listed(f) == "/b:0x1@5 /a:1x2@9 "
+}
+
+test "a failed or refused file call adds nothing, a failed shell command does" {
+    let f = lookout.model.LogFacts {}
+    let acts = no_acts()
+    wait_for_result("edit", 1, [place("/e", .Changed)], false, mut acts)
+    wait_for_result("shell", 1, [place("/s", .Deleted)], true, mut acts)
+    wait_for_result("no", 1, [place("/n", .Deleted)], true, mut acts)
+    wait_for_result("running", 1, [place("/r", .Looked)], false, mut acts)
+    fail_deeds(["edit", "shell"], .NotRefused, mut f, mut acts)
+    fail_deeds(["no"], .ByRules, mut f, mut acts)
+    settle(mut acts)
+    publish_visits(mut f, mut acts)
+    assert listed(f) == "/s:2x1@1 "
+}
+
+test "paths past the cap are left out and counted once each" {
+    let f = lookout.model.LogFacts {}
+    let acts = no_acts()
+    let many = KEEP_VISITS + 600
+    for i in 0..many {
+        call_on("c$i", 1, [place("/p$i", .Looked)], false, mut acts)
+        settle(mut acts)
+    }
+    publish_visits(mut f, mut acts)
+    assert f.visits.len() == KEEP_VISITS
+    assert f.visits[KEEP_VISITS - 1].path == "/p${many - 1}"
+    assert f.more_visits == 600
+    // One that comes back is no longer left out; another makes room for it.
+    call_on("again", 2, [place("/p0", .Looked)], false, mut acts)
+    settle(mut acts)
+    publish_visits(mut f, mut acts)
+    assert f.visits.len() == KEEP_VISITS
+    assert f.more_visits == 600
+}
+
+priv fn line(kind: str, extra: str, block: str) -> str {
+    "{\"type\":\"$kind\",\"timestamp\":\"2026-01-01T00:00:05Z\",\"message\":{\"content\":[$block]},\"cwd\":\"/w\"$extra}\n"
+}
+
+priv fn read_of(id: str) -> str {
+    line("assistant", "", "{\"type\":\"tool_use\",\"id\":\"$id\",\"name\":\"Read\",\"input\":{\"file_path\":\"/w/$id\"}}")
+}
+
+priv fn result(id: str, extra: str, error: str) -> str {
+    line("user", extra, "{\"type\":\"tool_result\",\"tool_use_id\":\"$id\",\"is_error\":$error,\"content\":\"x\"}")
+}
+
+priv fn facts_in_pieces(text: str, cut: u64) -> lookout.model.LogFacts {
+    let f = lookout.model.LogFacts {}
+    let seen = no_ids()
+    let bytes = std.bytes.of_str(text)
+    let used = read_lines(bytes[0..cut], "a", mut f, mut seen)
+    let _ = read_lines(bytes[used..bytes.len()], "a", mut f, mut seen)
+    f
+}
+
+priv fn state_of(f: lookout.model.LogFacts) -> str {
+    let out = ""
+    for d in f.deeds { out.push("[${d.call_id} ${d.done} ${d.failed} ${d.refusal is .ByPerson}]") }
+    for v in f.visits { out.push(" ${v.path}x${v.times}") }
+    out
+}
+
+test "a log's calls are settled by their results, however the reads are cut" {
+    let refused = ",\"toolDenialKind\":\"user-rejected\",\"toolDenialByPerson\":true"
+    let log = read_of("ok")
+    log.push(read_of("ok"))
+    log.push(result("ok", "", "false"))
+    log.push(read_of("bad"))
+    log.push(result("bad", "", "true"))
+    log.push(read_of("no"))
+    log.push(result("no", refused, "true"))
+    log.push(read_of("cut"))
+    log.push(line("user", "", "{\"type\":\"text\",\"text\":\"[Request interrupted by user]\"}"))
+    let whole = facts_in_pieces(log, log.len())
+    assert state_of(whole) == "[ok true false false][bad true true false][no true false true][cut true true false] /w/okx1"
+    assert whole.steps.len() == 4
+    for cut in 0..log.len() { assert state_of(facts_in_pieces(log, cut)) == state_of(whole) }
+}

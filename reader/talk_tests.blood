@@ -1,0 +1,122 @@
+namespace lookout.reader
+
+priv fn quoted(text: str) -> str { "\"${std.text.replace(text, "\n", "\\n")}\"" }
+
+priv fn person(content: str, extra: str) -> str {
+    "{\"type\":\"user\",\"timestamp\":\"2026-01-01T00:00:01Z\",\"message\":{\"content\":$content}$extra}\n"
+}
+
+priv fn typed(text: str) -> str { person(quoted(text), ",\"origin\":{\"kind\":\"human\"}") }
+
+priv fn spoken(text: str, stop: str) -> str {
+    "{\"type\":\"assistant\",\"timestamp\":\"2026-01-01T00:00:02Z\",\"message\":{\"id\":\"m\",\"model\":\"m\",\"content\":[{\"type\":\"text\",\"text\":${quoted(text)}}],\"stop_reason\":$stop}}\n"
+}
+
+priv fn talk_after(log: str) -> lookout.model.Talk {
+    let f = lookout.model.LogFacts {}
+    let seen = no_ids()
+    let _ = read_lines(std.bytes.of_str(log), MAIN_SESSION, mut f, mut seen)
+    assert f.bad_lines == 0
+    f.talk
+}
+
+priv const DONE: str = "\"end_turn\""
+
+test "the last message typed by a person is kept in one line" {
+    let t = talk_after("${typed("old")}${typed("Please fix\nthe **menu**.\n\nThanks")}")
+    assert t.asked == "Please fix the menu. Thanks"
+    assert t.asked_ns == time_of("2026-01-01T00:00:01Z")
+}
+
+test "messages Claude Code sends by itself are not the person's" {
+    let own = typed("mine")
+    for extra in ["", ",\"origin\":null", ",\"origin\":{\"kind\":\"task-notification\"}", ",\"origin\":{\"kind\":\"peer\"}"] {
+        assert talk_after("$own${person("\"theirs\"", extra)}").asked == "mine"
+    }
+}
+
+test "a refusal and the line that follows it are not the person's message" {
+    let refused = person("[{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"is_error\":true,\"content\":\"rejected\"}]", ",\"toolDenialKind\":\"user-rejected\",\"toolDenialByPerson\":true")
+    let marker = person("[{\"type\":\"text\",\"text\":\"[Request interrupted by user for tool use]\"}]", "")
+    assert talk_after("${typed("mine")}$refused$marker").asked == "mine"
+}
+
+test "a picture without words is a message without text" {
+    let t = talk_after(person("[{\"type\":\"image\",\"source\":{}}]", ",\"origin\":{\"kind\":\"human\"}"))
+    assert t.asked == ""
+}
+
+test "only the reply that ends a turn is kept" {
+    let t = talk_after("${spoken("All done.", DONE)}${spoken("Let me look", "\"tool_use\"")}${spoken("Partly", "null")}")
+    assert t.reply == "All done."
+    assert t.reply_ns == time_of("2026-01-01T00:00:02Z")
+}
+
+test "a reply is its first paragraph and the question it ends with" {
+    let t = talk_after(spoken("I fixed it.\nIt works.\n\nDetails here.\n\nShall I **publish it?**", DONE))
+    assert t.reply == "I fixed it. It works."
+    assert t.question == "Shall I publish it?"
+    assert talk_after(spoken("Ready?\n\nI think so.", DONE)).question == ""
+    assert talk_after(spoken("Ready?", DONE)).question == "Ready?"
+    assert talk_after("${spoken("Ready?", DONE)}${spoken("Yes.", DONE)}").question == ""
+}
+
+test "code is dropped from what is kept" {
+    let t = talk_after(spoken("Run this:\n```sh\nrm -r zz\n```\n\nOK?\n```\nzz never closed?", DONE))
+    assert t.reply == "Run this:"
+    assert t.question == "OK?"
+    assert talk_after(spoken("```\nzz\n```", DONE)).reply == ""
+}
+
+test "every form of web address is replaced" {
+    assert excerpt("see https://a.b/c?d=1.") == "see (web address)."
+    assert excerpt("[here](http://a.b/c), <https://x.y>") == "[here]((web address)), <(web address)>"
+    assert excerpt("WWW.a.b or www.c.d?") == "(web address) or (web address)?"
+    assert excerpt("https://a.b|https://c.d") == "(web address)|(web address)"
+    assert excerpt("a:// ://b www.") == "(web address) (web address) (web address)."
+    assert excerpt("either/or note.txt") == "either/or note.txt"
+}
+
+test "what is plainly a key is hidden and ordinary words are not" {
+    for key in ["sk-made-up-0000000000", "TOKEN=ghp_madeup0000000000", "`AKIAMADEUP0000000000`", "\"abcdefghij0123456789abcdefghij0123\""] {
+        assert excerpt("use $key now") == "use (hidden key) now"
+    }
+    for word in ["task-management-system", "/work/2026/notes-about-the-garden-2026-01-01.txt", "sk-short", "incomprehensibilitiesandsuchlikewords", "00000000000000000000000000000000000"] {
+        assert excerpt(word) == word
+    }
+}
+
+test "long text is cut at a word and says so" {
+    let long = std.text.repeat("word ", 1000)
+    let cut = excerpt(long)
+    assert cut.char_count() <= LONGEST + 1
+    assert cut.ends_with(" word…")
+    let one = excerpt(std.text.repeat("é", 5000))
+    assert one.char_count() == LONGEST + 1
+    assert excerpt(std.text.repeat("word ", 100)).ends_with("word")
+}
+
+test "any text at all gives a capped excerpt without an address" (seed: u64, mut t: std.Tape) {
+    let bits = ["http", "://", "www.", ".", " ", "é", "\n", "```", "\n\n", "?", ")", "*", "#", "sk-", "a1", "\u{1b}[31m", "|", "漢字"]
+    let text = ""
+    for _ in 0..t.pick(400) { text.push(bits[t.pick(bits.len())]) }
+    for p in paragraphs(text) {
+        let short = excerpt(p)
+        assert short.char_count() <= LONGEST + 1
+        assert !std.text.contains(short, "://")
+        assert !std.text.contains(short, "\n")
+        let _ = asks(p)
+    }
+}
+
+test "Lookout's keep-warm message and its reply are left out" {
+    let before = "${typed("mine")}${spoken("Done.", DONE)}"
+    let kept = "$before${typed(" ${lookout.model.KEEP_WARM_MESSAGE}\n")}${spoken("ok", DONE)}"
+    let t = talk_after(kept)
+    assert t.asked == "mine" && t.reply == "Done."
+    assert t.asked_ns == talk_after(before).asked_ns && t.reply_ns == talk_after(before).reply_ns
+    let later = talk_after("$kept${spoken("The build finished.", DONE)}")
+    assert later.asked == "mine" && later.reply == "The build finished."
+    let after = talk_after("$kept${typed("next")}${spoken("Sure.", DONE)}")
+    assert after.asked == "next" && after.reply == "Sure." && !after.keeping
+}

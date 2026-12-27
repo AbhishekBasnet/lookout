@@ -1,0 +1,167 @@
+/// PURPOSE  Type one short message into a resting Claude session, so that its conversation stays
+///          ready.
+/// WHY      The only code that types into a session, so everything that makes it safe is here
+///          and in input_box.blood.
+///          Enter goes separately: sent in the same step as the text, Claude reads both as one
+///          paste and takes the Enter for a line break (seen in a real session).
+/// RULES    Never guess. Nothing is typed unless every check passes, and Enter is pressed only
+///          once, after our message alone was seen in the box. The last check and the typing are
+///          one tmux step, and so are the cursor of the last look and Enter, because the person
+///          could type in between. The box is never cleared: they may have added to it.
+/// EFFECTS  std.sys.Fs (read only), std.sys.Process (tmux), std.sys.Clock
+namespace lookout.action
+
+/// Asked of tmux; `parse_spot` reads exactly this.
+priv const SPOT_FORMAT: str = "#{pane_id} #{pane_pid} #{cursor_x} #{cursor_y} #{pane_in_mode} #{pane_synchronized}"
+/// What tmux prints instead of typing when its own last check fails.
+priv const REFUSED: str = "refused"
+
+/// Claude takes a moment to draw what was typed; Enter too soon would count as part of it.
+priv const SETTLE_NS: i64 = 300000000
+priv const LOOK_AGAIN_NS: i64 = 150000000
+priv const LOOKS_FOR_TEXT: u64 = 10
+priv const LOOKS_FOR_SENT: u64 = 14
+
+/// The pane as it was just now. `linked` panes all receive what is typed into one of them.
+priv struct Spot { pane: str, pid: u64, x: u64, y: u64, in_mode: bool, linked: bool }
+
+/// One look at the pane: where the cursor is and what is on screen.
+priv struct Look { spot: Spot, screen: str }
+
+/// "" when the message was sent, otherwise one plain sentence for the person.
+pub fn keep_warm(home: str, pid: u64, proc_start: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    try {
+        attempt_warm(home, pid, proc_start)?
+        ""
+    } catch {
+        e => warm_sentence(e)
+    }
+}
+
+priv fn attempt_warm(home: str, pid: u64, proc_start: str) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refusal } {
+    let target = find_target(home, pid, proc_start)?
+    check_resting(home, pid, proc_start)?
+    let first = look(target)?
+    check_box(first.spot, first.screen)?
+    let typed = guarded(first.spot, still_empty(first.spot), typing(first.spot.pane))
+    // No answer does not mean nothing was typed.
+    let .Some(said) = typed else { fail .MaybeTyped }
+    if said.trim() == REFUSED { fail .TypingRefused }
+    let seen = await_message(target)?
+    let entered = guarded(seen, unchanged(seen, seen.x, seen.y), enter(seen.pane))
+    let .Some(answer) = entered else { fail .MaybeTyped }
+    if answer.trim() == REFUSED { fail .LeftInBox }
+    await_sent(target)?
+}
+
+priv fn look(target: Target) -> Look needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refusal } {
+    let .Some(spot_text) = run(["tmux", "display-message", "-p", "-t", target.pane.clone(), SPOT_FORMAT]) else { fail .TmuxSilent }
+    let spot = check_spot(target, spot_text)?
+    let .Some(screen) = run(["tmux", "capture-pane", "-e", "-p", "-t", spot.pane.clone()]) else { fail .TmuxSilent }
+    Look { spot, screen }
+}
+
+/// Runs `command` only if `condition` still holds, both inside tmux.
+priv fn guarded(spot: Spot, condition: str, command: str) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    run(["tmux", "if-shell", "-t", spot.pane.clone(), "-F", condition.clone(), command.clone(), "display-message -p $REFUSED"])
+}
+
+/// The spot of the first look that shows our message, and nothing else, in the box.
+priv fn await_message(target: Target) -> Spot needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refusal } {
+    std.time.sleep(std.time.Duration { ns: SETTLE_NS })
+    for i in 0..LOOKS_FOR_TEXT {
+        if i > 0 { std.time.sleep(std.time.Duration { ns: LOOK_AGAIN_NS }) }
+        // The text is in the box by now, so no reason may say that nothing was typed.
+        try {
+            let seen = look(target)?
+            if box_holds(seen.screen, seen.spot.y, lookout.model.KEEP_WARM_MESSAGE) { return seen.spot }
+        } catch { e => { fail .LeftInBox } }
+    }
+    fail .LeftInBox
+}
+
+/// Whether the message is still in the box, .None if no box can be read. A failed look is
+/// handed back and not raised: after Enter it is no reason to stop looking.
+priv fn kept_now(target: Target) -> Result<Option<bool>, Refusal> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    try {
+        let seen = look(target)?
+        .Ok(box_keeps(seen.screen, seen.spot.y, lookout.model.KEEP_WARM_MESSAGE))
+    } catch { e => .Err(e) }
+}
+
+/// Waits for the message to leave the box. It never presses Enter again.
+priv fn await_sent(target: Target) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refusal } {
+    let still_there = false
+    for _ in 0..LOOKS_FOR_SENT {
+        std.time.sleep(std.time.Duration { ns: LOOK_AGAIN_NS })
+        match kept_now(target) {
+            .Ok(.Some(kept)) => {
+                if !kept { return }
+                still_there = true
+            }
+            .Ok(.None) => { still_there = false }
+            .Err(_) => { still_there = false }
+        }
+    }
+    if still_there { fail .LeftInBox }
+    fail .MaybeTyped
+}
+
+/// The list read afresh: what the screen showed may be seconds old.
+priv fn check_resting(home: str, pid: u64, proc_start: str) -> () needs { std.sys.Fs } fails { Refusal } {
+    let entries: Vec<lookout.reader.Entry> = []
+    try { entries = lookout.reader.list_entries(home)? } catch { std.sys.IoError { .. } => { fail .ListUnreadable } }
+    for e in entries {
+        if e.pid == pid && e.proc_start == proc_start && e.status == "idle" { return }
+    }
+    fail .NotResting
+}
+
+priv fn check_spot(target: Target, spot_text: str) -> Spot needs { std.sys.Fs } fails { Refusal } {
+    let .Some(spot) = parse_spot(spot_text) else { fail .PaneMissing }
+    // The number goes into a command tmux reads, so it must be a pane number and nothing more.
+    if spot.pane != target.pane || !is_pane_id(spot.pane) { fail .PaneMissing }
+    // Another tmux server reuses the same numbers.
+    if !lookout.reader.runs_inside(target.pid, spot.pid) { fail .OtherTmux }
+    if spot.linked { fail .PanesLinked }
+    // Scrolling: what is on screen is not the box.
+    if spot.in_mode { fail .BoxNotSeen }
+    spot
+}
+
+priv fn check_box(spot: Spot, screen: str) -> () fails { Refusal } {
+    match box_state(screen, spot.x, spot.y) {
+        .Empty => {}
+        .Typed => { fail .BoxHasText }
+        .NotSeen => { fail .BoxNotSeen }
+    }
+}
+
+priv fn parse_spot(text: str) -> Option<Spot> {
+    let f = text.trim().split(" ")
+    if f.len() != 6 { return .None }
+    .Some(Spot { pane: f[0].clone(), pid: number(f[1])?, x: number(f[2])?, y: number(f[3])?, in_mode: f[4] != "0", linked: f[5] != "0" })
+}
+
+/// "%" followed by digits only.
+priv fn is_pane_id(pane: str) -> bool {
+    if pane.len() < 2 || !pane.starts_with("%") { return false }
+    for i in 1..pane.len() {
+        if !std.text.is_ascii_digit(std.text.byte(pane, i)) { return false }
+    }
+    true
+}
+
+/// tmux's own test, made in the same step as what is typed: the cursor where it was seen, the
+/// same program in the pane, no scrolling and no linked panes.
+priv fn unchanged(spot: Spot, x: u64, y: u64) -> str {
+    "#{&&:#{==:#{cursor_x},$x},#{&&:#{==:#{cursor_y},$y},#{&&:#{==:#{pane_pid},${spot.pid}},#{&&:#{==:#{pane_in_mode},0},#{==:#{pane_synchronized},0}}}}}"
+}
+
+/// An empty box has the cursor at its start, wherever it was when looked at.
+priv fn still_empty(spot: Spot) -> str { unchanged(spot, HOME_X, spot.y) }
+
+/// -l types the text as it is.
+priv fn typing(pane: str) -> str { "send-keys -t $pane -l '${lookout.model.KEEP_WARM_MESSAGE}'" }
+
+priv fn enter(pane: str) -> str { "send-keys -t $pane Enter" }

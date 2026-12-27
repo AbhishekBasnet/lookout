@@ -1,0 +1,44 @@
+/// PURPOSE  Decide whether Enter may ask to switch to a session, and say why not.
+/// WHY      The one path that leads to something happening outside the app.
+/// RULES    One order at a time. Never order a switch from outside tmux, or to a session
+///          with no pane. Whether a session is in Lookout's own pane is not decided here:
+///          separate tmux servers reuse pane numbers, and only action/ can tell them apart.
+/// EFFECTS  none (action/ does the switching)
+namespace lookout.screen
+
+priv fn ask_to_jump(mut s: State) {
+    if s.jump is .Pending { pid: _ } { return }
+    let .Some(pid) = jump_target(s) else { return }
+    let .Some(x) = find_session(s, pid) else { return }
+    match s.own_pane {
+        .Outside => { s.notice = .NotInTmux { pid } },
+        .Inside => {
+            if x.pane.is_empty() {
+                s.notice = .NoPane { pid }
+            } else {
+                s.jump = .Pending { pid }
+                s.notice = .Nothing
+                s.order = .Some(lookout.model.Order.Jump { pid })
+            }
+        },
+    }
+}
+
+/// The session the page is about, otherwise the highlighted one. None once it has closed: the
+/// highlight has moved to a neighbour by then, which isn't what the person was looking at.
+priv fn jump_target(s: State) -> Option<u64> {
+    match s.page {
+        .Sessions => cursor_pid(s),
+        .Session { pid } => .Some(pid),
+        .Helper { pid, id: _ } => .Some(pid),
+        .Closed => .None,
+        .Browser => .None,
+        .Help => .None,
+    }
+}
+
+priv fn jump_done(mut s: State, note: str) {
+    s.jump = .Idle
+    let text = clean_text(note)
+    s.notice = if text.is_empty() { Notice.Nothing } else { Notice.Note { text } }
+}

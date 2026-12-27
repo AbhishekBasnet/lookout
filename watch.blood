@@ -1,0 +1,157 @@
+/// PURPOSE  The background task: read the logs while saying how far it is, keep that screen up
+///          for at least a second, then look once a second, and carry out the screen's orders.
+/// WHY      Reading files and running tmux take time, so they happen here and the screen
+///          never waits. It is a file of its own to keep main.blood pure wiring.
+/// EFFECTS  std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, terminal.TermWakeSys
+namespace lookout
+
+priv const LOOK_EVERY_NS: u64 = 1000000000
+// The user wants the loading screen long enough to be read, however short the logs are.
+priv const SHOW_LOADING_NS: u64 = 1000000000
+
+/// Ends when either channel is closed.
+priv fn watch(home: str, own_pane: str, orders: std.sync.Channel<lookout.model.Order>, screen: std.sync.Sink<lookout.model.Msg>, waker: terminal.Waker) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, terminal.TermWakeSys } {
+    // The monotonic clock: a change of the computer's time can't stretch the wait.
+    let started_ns = std.perf.now_ns()
+    let memory = lookout.reader.Memory.new()
+    if !read_first(home, own_pane, orders, screen, waker, mut memory) { return }
+    // Before the look, so that what it shows is fresh.
+    if !hold_loading(home, own_pane, started_ns, orders, screen, waker) { return }
+    let first = true
+    let versions = lookout.model.VersionReport {}
+    while true {
+        let snap = lookout.reader.look(home, mut memory)
+        // Which program each number meant when last looked, to hand to the jump.
+        let started = std.Map.new<u64, str>()
+        for s in snap.sessions { started.insert(s.pid, s.proc_start.clone()) }
+        let report = lookout.reader.version_report(home, snap, versions)
+        if first {
+            // Waits for room: the loading notes may still fill the inbox.
+            match screen.send(.Looked { snap }) {
+                .Ok(_) => {},
+                .Err(_) => { break },
+            }
+            first = false
+        } else {
+            match screen.try_send(.Looked { snap }) {
+                .Ok(_) => {},
+                .Err(e) => match e {
+                    // The screen is behind; a newer look follows in a second.
+                    .Full { item } => {},
+                    .Closed { item } => { break },
+                },
+            }
+        }
+        if report != versions {
+            // If there is no room it stays different, and goes with the next look.
+            if screen.try_send(.Versions { report: report.clone() }) is .Ok(_) { versions = move report }
+        }
+        let _ = waker.wake()
+        match orders.recv_timeout(LOOK_EVERY_NS) {
+            .Ok(order) => {
+                if !carry_out(home, own_pane, order, started, screen, waker) { break }
+            },
+            .Err(e) => match e {
+                .Timeout => {},
+                .Closed => { break },
+            },
+        }
+    }
+}
+
+/// Reads every session's logs before the first look, telling the screen after each.
+/// False when Lookout is closing.
+priv fn read_first(home: str, own_pane: str, orders: std.sync.Channel<lookout.model.Order>, screen: std.sync.Sink<lookout.model.Msg>, waker: terminal.Waker, mut memory: lookout.reader.Memory) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, terminal.TermWakeSys } {
+    let steps = lookout.reader.begin(home, mut memory)
+    if steps.is_empty() { return true }
+    say_loading(steps, screen, waker)
+    for i in 0..steps.len() {
+        // Orders are taken between sessions, without waiting.
+        while true {
+            match orders.try_recv() {
+                .Ok(order) => {
+                    if !obey_early(home, own_pane, order, screen, waker) { return false }
+                },
+                .Err(e) => match e {
+                    .Empty => { break },
+                    .Closed => { return false },
+                },
+            }
+        }
+        lookout.reader.read_ahead(home, steps[i].pid, mut memory, { => orders.is_closed() })
+        steps[i].done = true
+        say_loading(steps, screen, waker)
+    }
+    true
+}
+
+/// Waits out what is left of the loading screen's time. Closing ends the wait at once.
+/// False when Lookout is closing.
+priv fn hold_loading(home: str, own_pane: str, started_ns: u64, orders: std.sync.Channel<lookout.model.Order>, screen: std.sync.Sink<lookout.model.Msg>, waker: terminal.Waker) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, terminal.TermWakeSys } {
+    while true {
+        let left = still_to_wait(started_ns, std.perf.now_ns())
+        if left == 0 { break }
+        match orders.recv_timeout(left) {
+            .Ok(order) => {
+                if !obey_early(home, own_pane, order, screen, waker) { return false }
+            },
+            .Err(e) => match e {
+                .Timeout => {},
+                .Closed => { return false },
+            },
+        }
+    }
+    !orders.is_closed()
+}
+
+/// How long the loading screen has still to stay up. Never more than its whole time, and
+/// none if the clock reads earlier than at the start.
+priv fn still_to_wait(started_ns: u64, now_ns: u64) -> u64 {
+    if now_ns < started_ns || now_ns - started_ns >= SHOW_LOADING_NS { return 0 }
+    SHOW_LOADING_NS - (now_ns - started_ns)
+}
+
+/// An order given before the first look, when no start times are known yet.
+priv fn obey_early(home: str, own_pane: str, order: lookout.model.Order, screen: std.sync.Sink<lookout.model.Msg>, waker: terminal.Waker) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, terminal.TermWakeSys } {
+    carry_out(home, own_pane, order, started_now(home), screen, waker)
+}
+
+priv fn say_loading(steps: Vec<lookout.model.LoadStep>, screen: std.sync.Sink<lookout.model.Msg>, waker: terminal.Waker) needs { terminal.TermWakeSys } {
+    match screen.try_send(.Loading { steps: steps.clone() }) {
+        .Ok(_) => {},
+        // A later note or the first look says more; a closed screen ends the orders too.
+        .Err(_) => {},
+    }
+    let _ = waker.wake()
+}
+
+priv fn started_now(home: str) -> std.Map<u64, str> needs { std.sys.Fs } {
+    let out = std.Map.new<u64, str>()
+    // With no list the jump gets no start time and says why it can't go.
+    let listed = try { lookout.reader.list_entries(home)? } catch { std.sys.IoError { .. } => [] }
+    for e in listed { out.insert(e.pid, e.proc_start.clone()) }
+    out
+}
+
+/// False when the screen is gone.
+priv fn carry_out(home: str, own_pane: str, order: lookout.model.Order, started: std.Map<u64, str>, screen: std.sync.Sink<lookout.model.Msg>, waker: terminal.Waker) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, terminal.TermWakeSys } {
+    match order {
+        .Jump { pid } => {
+            let note = lookout.action.jump(home, own_pane, pid, started.get_cloned(pid) ?? "")
+            match screen.send(.Jumped { note }) {
+                .Ok(_) => {},
+                .Err(_) => { return false },
+            }
+            let _ = waker.wake()
+        },
+        .KeepWarm { pid } => {
+            let note = lookout.action.keep_warm(home, pid, started.get_cloned(pid) ?? "")
+            match screen.send(.KeptWarm { note }) {
+                .Ok(_) => {},
+                .Err(_) => { return false },
+            }
+            let _ = waker.wake()
+        },
+    }
+    true
+}

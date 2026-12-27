@@ -1,0 +1,104 @@
+/// PURPOSE  The same promise as built_tests.blood, for things that happen around an open page:
+///          the window changes, a notice comes and goes, what the page is about disappears.
+/// EFFECTS  none
+namespace lookout.screen
+
+test "a resized window never gets rows made for the old one" {
+    for page in 0..5u64 {
+        let s = at_page(page, 100, 30)
+        // Across both sides of two panels, the short heights and too small to draw at all.
+        for (cols, rows) in [(160u16, 30u16), (100u16, 30u16), (101u16, 30u16), (129u16, 30u16), (130u16, 30u16), (129u16, 30u16), (80u16, 24u16), (80u16, 27u16), (80u16, 28u16), (80u16, 35u16), (80u16, 34u16), (60u16, 20u16), (240u16, 30u16), (242u16, 30u16), (242u16, 60u16), (242u16, 25u16)] {
+            let _ = check_frame(mut s, cols, rows, "page $page resized")
+            key(mut s, terminal.KEY_DOWN)
+            let _ = check_frame(mut s, cols, rows, "page $page resized and moved")
+        }
+    }
+}
+
+test "a notice coming and going, and a jump under way, are shown" {
+    for (cols, rows) in sizes() {
+        for page in 1..3u64 {
+            let s = at_page(page, cols, rows)
+            key(mut s, terminal.KEY_ENTER)
+            assert shows(check_frame(mut s, cols, rows, "jumping"), "Going to")
+            update(mut s, .Jumped(std.text.repeat("That terminal has gone away. ", 8)))
+            assert shows(check_frame(mut s, cols, rows, "a long notice"), "gone away")
+            key(mut s, terminal.KEY_PAGE_DOWN)
+            let _ = check_frame(mut s, cols, rows, "scrolled under a notice")
+            update(mut s, .Jumped(""))
+            assert !shows(check_frame(mut s, cols, rows, "notice gone"), "gone away")
+        }
+    }
+}
+
+test "a session or helper that goes while its page is open is said at once" {
+    for (cols, rows) in sizes() {
+        for page in 1..3u64 {
+            let s = at_page(page, cols, rows)
+            let left = rich_sessions()
+            left.retain { x => !(x.pid == 1) }
+            look(mut s, move left)
+            let _ = check_frame(mut s, cols, rows, "session closed")
+            key(mut s, terminal.KEY_ESCAPE)
+            let _ = check_frame(mut s, cols, rows, "left the closed page")
+        }
+        let s = at_page(2, cols, rows)
+        let fewer = rich_sessions()
+        fewer[0].helpers.retain { h => !(h.id == "h1") }
+        look(mut s, move fewer)
+        assert shows(check_frame(mut s, cols, rows, "helper gone"), "no longer listed")
+    }
+}
+
+test "browser warnings appear and go on the page that is open" {
+    for (cols, rows) in sizes() {
+        let s = at_page(3, cols, rows)
+        let warned = rich_sessions()
+        warned[0].warnings = [lookout.model.TabWarning { tab: 7, first: "Find slow pages", second: "Compare libraries", at_ns: NOW_NS, no_tab: false }]
+        look(mut s, move warned)
+        assert shows(check_frame(mut s, cols, rows, "warning"), "same tab")
+        look(mut s, rich_sessions())
+        assert !shows(check_frame(mut s, cols, rows, "warning gone"), "same tab")
+    }
+}
+
+test "the first look replaces the loading screen, and an empty one the pages" {
+    for (cols, rows) in sizes() {
+        let s = State.new("%99")
+        let _ = check_frame(mut s, cols, rows, "loading")
+        look(mut s, rich_sessions())
+        let _ = check_frame(mut s, cols, rows, "first look")
+        open_session(mut s, 1)
+        let _ = check_frame(mut s, cols, rows, "opened")
+        look(mut s, [])
+        let _ = check_frame(mut s, cols, rows, "nothing left")
+    }
+}
+
+/// The file list's rows are moved over from the rows being replaced, so they must not travel
+/// from one session's page to another's.
+test "one session's file list never turns up on another's page" {
+    for (cols, rows) in sizes() {
+        let sessions = rich_sessions()
+        sessions[1].facts.visits = [a_visit("/home/ann/work/Shop/prices.csv", .Changed, 9)]
+        let s = started(sessions)
+        open_session(mut s, 1)
+        let _ = check_frame(mut s, cols, rows, "first session")
+        update(mut s, .PickSession(2))
+        let text = check_frame(mut s, cols, rows, "straight to the second session")
+        assert shows(text, "Shop")
+        if rows >= 200 { assert shows(text, "prices.csv") && !shows(text, "file100.ts") }
+    }
+}
+
+/// Esc from the second helper's page leads to the first's while the second stays picked, so
+/// only the page itself tells the two apart.
+test "going back to the first helper's page does not show the second's" {
+    for (cols, rows) in sizes() {
+        let s = at_page(2, cols, rows)
+        update(mut s, .PickHelper("h2"))
+        let _ = check_frame(mut s, cols, rows, "second helper")
+        key(mut s, terminal.KEY_ESCAPE)
+        assert shows(check_frame(mut s, cols, rows, "back to the first helper"), "Find slow pages")
+    }
+}

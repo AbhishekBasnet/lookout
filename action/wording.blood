@@ -1,0 +1,53 @@
+/// PURPOSE  Words for getting back to Lookout, using the person's own tmux keys.
+/// WHY      The way back differs by where we jumped, and people rebind these keys, so the
+///          words are built from what tmux reports and can be tested without tmux.
+/// EFFECTS  none
+namespace lookout.action
+
+/// `prefix` is `show-options -gv prefix`, `bindings` is `list-keys -T prefix`.
+/// Without a usable key it says less rather than naming a wrong one.
+priv fn back_words(way: WayBack, prefix: Option<str>, bindings: Option<str>) -> str {
+    let command = match way {
+        .OtherSession => "switch-client -l",
+        .OtherWindow => "last-window",
+        .SameWindow => "last-pane",
+    }
+    let plain = "Lookout is still running where you left it."
+    let .Some(p) = prefix else { return plain }
+    let .Some(table) = bindings else { return plain }
+    let .Some(key) = key_for(command, table) else { return plain }
+    let first = p.trim()
+    if first.is_empty() || first == "None" { return plain }
+    "To get back to Lookout, press ${key_words(first)}, then ${key_words(key)}."
+}
+
+/// Lines look like `bind-key -r -T prefix L switch-client -l`.
+priv fn key_for(command: str, bindings: str) -> Option<str> {
+    for line in bindings.lines() {
+        let words = [w.clone() for w in line.split(" ") if !w.is_empty()]
+        for i in 0..words.len() {
+            if words[i] == "prefix" && i + 2 < words.len() {
+                let bound = std.text.join(words.slice(i + 2, words.len()), " ")
+                if bound == command { return .Some(unescaped(words[i + 1])) }
+                break
+            }
+        }
+    }
+    .None
+}
+
+/// list-keys writes some keys with a backslash, such as `\;`.
+priv fn unescaped(key: str) -> str {
+    if key.len() > 1 && key.starts_with("\\") { std.text.replace(key, "\\", "") } else { key.clone() }
+}
+
+/// "C-b" -> "Ctrl+b", "L" -> "Shift+L", "l" -> "the letter l".
+priv fn key_words(key: str) -> str {
+    if key.starts_with("C-") { return "Ctrl+${std.text.replace(key, "C-", "")}" }
+    if key.starts_with("M-") { return "Alt+${std.text.replace(key, "M-", "")}" }
+    if key.len() != 1 { return "the $key key" }
+    let c = key.byte(0)
+    if c >= 'A' && c <= 'Z' { return "Shift+$key" }
+    if c >= 'a' && c <= 'z' { return "the letter $key" }
+    "the $key key"
+}

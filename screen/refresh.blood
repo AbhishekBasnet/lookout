@@ -1,0 +1,70 @@
+/// PURPOSE  Turn the newest look into what is drawn: its order, hidden names and file lists.
+/// WHY      Done once a look, never once a frame. Joining files is slow, so a session whose
+///          files can't have changed keeps the lists it has.
+/// RULES    Lists are reused only when everything they are made from is equal. A change of
+///          privacy rebuilds them all, so hidden and shown names never mix.
+/// EFFECTS  none
+namespace lookout.screen
+
+/// New data. What was there before is only used to see which file lists still hold.
+priv fn take_look(mut s: State, move fresh: lookout.model.Snapshot) {
+    let next = move fresh
+    put_in_order(mut next.sessions)
+    let hidden = std.mem.replace(mut s.seen, .None)
+    let open = std.mem.replace(mut s.shown, .Some(move next))
+    rebuild_shown(mut s, if hidden is .Some(_) { move hidden } else { move open })
+}
+
+/// Call after privacy changes.
+priv fn refresh_shown(mut s: State) { rebuild_shown(mut s, .None) }
+
+/// `before` is the earlier look as it arrived, only if privacy is as it was then.
+priv fn rebuild_shown(mut s: State, move before: Option<lookout.model.Snapshot>) {
+    match s.privacy {
+        .Hidden => {
+            if s.seen is .None { s.seen = std.mem.replace(mut s.shown, .None) }
+            if s.seen is .Some(snap) { s.shown = .Some(hide_names(snap)) }
+        },
+        .Open => if s.seen is .Some(_) { s.shown = std.mem.replace(mut s.seen, .None) },
+    }
+    // Closed sessions are dropped because only those still there are moved across.
+    let old_files = std.mem.replace(mut s.files, Map.new<u64, Found>())
+    let old_proven = std.mem.replace(mut s.proven, Map.new<u64, Vec<lookout.model.Layer>>())
+    if s.shown is .Some(snap) {
+        for i in 0..snap.sessions.len() {
+            let pid = snap.sessions[i].pid
+            // Judged from the names as they arrived: hidden ones can look equal when they aren't.
+            let same = if s.seen is .Some(real) { unchanged(before, real.sessions[i]) } else { unchanged(before, snap.sessions[i]) }
+            let files: Option<Found> = if same { old_files.remove(pid) } else { .None }
+            s.files.insert(pid, files ?? found_files(snap.sessions[i]))
+            let proven: Option<Vec<lookout.model.Layer>> = if same { old_proven.remove(pid) } else { .None }
+            // Layers come from the paths before H hides them.
+            let layers = proven ?? (if s.seen is .Some(real) { proven_layers(real.sessions[i]) } else { proven_layers(snap.sessions[i]) })
+            s.proven.insert(pid, move layers)
+        }
+    }
+    forget_built(mut s)
+}
+
+priv fn unchanged(before: Option<lookout.model.Snapshot>, now: lookout.model.Session) -> bool {
+    if before is .Some(snap) {
+        for x in snap.sessions { if x.pid == now.pid { return same_files(x, now) } }
+    }
+    false
+}
+
+/// Compares all that `found_files`, `proven_layers` and hiding read to make the lists: the
+/// folder, each agent's paths themselves, and each helper's id (it numbers hidden helpers) and
+/// job (it names who). Counts and times alone could miss a change.
+priv fn same_files(a: lookout.model.Session, b: lookout.model.Session) -> bool {
+    if a.folder != b.folder || a.helpers.len() != b.helpers.len() || !same_visits(a.facts, b.facts) { return false }
+    for i in 0..a.helpers.len() {
+        if a.helpers[i].id != b.helpers[i].id || a.helpers[i].job != b.helpers[i].job { return false }
+        if !same_visits(a.helpers[i].facts, b.helpers[i].facts) { return false }
+    }
+    true
+}
+
+priv fn same_visits(a: lookout.model.LogFacts, b: lookout.model.LogFacts) -> bool {
+    a.more_visits == b.more_visits && a.visits == b.visits
+}

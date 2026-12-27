@@ -1,0 +1,169 @@
+/// PURPOSE  What the screen remembers between frames, and the contract main.blood uses.
+/// WHY      One file says what can change; every other file only reads or edits these fields.
+/// RULES    Selection is kept by pid and helper id, never by row number, so it survives
+///          sessions appearing, vanishing and reordering.
+/// EFFECTS  none
+namespace lookout.screen
+
+pub struct State {
+    priv own_pane: OwnPane,
+    /// Sessions being read before the first look, cleaned; empty afterwards.
+    priv loading: Vec<lookout.model.LoadStep>,
+    /// The furthest the loading bar has been, out of 1000, so that it never goes back.
+    priv progress: u64,
+    /// What is drawn: the cleaned look, or a copy with names hidden. Its sessions are kept in
+    /// screen order. `None` until the first look finishes.
+    priv shown: Option<lookout.model.Snapshot>,
+    /// The look as it arrived, kept apart only while names are hidden, so that it is never
+    /// copied otherwise. Same sessions in the same order as `shown`.
+    priv seen: Option<lookout.model.Snapshot>,
+    /// Always empty: what `sessions_of` lends before the first look.
+    priv nobody: Vec<lookout.model.Session>,
+    /// Each session's files, joined and sorted once a look: too slow to redo on every frame.
+    priv files: Map<u64, Found>,
+    /// Layers each session's files show a change in; from the paths before H hides them.
+    priv proven: Map<u64, Vec<lookout.model.Layer>>,
+    /// Whether Lookout fits the installed Claude Code; cleaned.
+    priv versions: lookout.model.VersionReport,
+    /// The rows of the page being read; see built.blood.
+    priv built: Built,
+    priv page: Page,
+    /// Where Esc leads, nearest last; empty means the list of sessions.
+    priv trail: Vec<Page>,
+    priv cursor: Cursor,
+    /// Row of the selected session, used only to pick a neighbour if it vanishes.
+    priv spot: u64,
+    /// Of the only panel, or the left one of two.
+    priv scroll: u64,
+    /// Of the right one of two.
+    priv side_scroll: u64,
+    /// Which panel the keys are for; means nothing with one panel.
+    priv side: Side,
+    priv wording: Wording,
+    priv privacy: Privacy,
+    priv jump: Jump,
+    /// The session a keep-warm message was ordered for, until the answer arrives.
+    priv warming: Option<u64>,
+    priv notice: Notice,
+    priv order: Option<lookout.model.Order>,
+    /// Counts looks, to animate working glyphs without a timer.
+    priv beat: u64,
+    priv columns: u64,
+    priv rows: u64,
+    /// The size of the last frame, columns * 65536 + rows; 0 once taken. The terminal sends no
+    /// size at startup, and `draw` only reads the state, so it leaves it here.
+    priv drawn: std.sync.Atomic<u64>,
+}
+
+@derive(Copy)
+priv enum Wording { Plain, Technical }
+
+@derive(Copy)
+priv enum Privacy { Open, Hidden }
+
+@derive(Copy)
+priv enum OwnPane { Outside, Inside }
+
+/// `Closed` takes the place of a page whose session has ended.
+priv enum Page { Sessions, Session { pid: u64 }, Helper { pid: u64, id: str }, Closed, Browser, Help }
+
+/// A helper is only ever selected on its session's page or its own, never in the list.
+priv enum Cursor { Nothing, Session { pid: u64 }, Helper { pid: u64, id: str } }
+
+@derive(Copy)
+priv enum Jump { Idle, Pending { pid: u64 } }
+
+/// One sentence above the key hints. Names are looked up when drawn, so hiding them later
+/// also hides them here.
+priv enum Notice {
+    Nothing,
+    Note { text: str },
+    NotInTmux { pid: u64 },
+    NoPane { pid: u64 },
+    HelperGone,
+    /// Waiting for a second press.
+    AskWarm { pid: u64 },
+    /// Why the message can't be offered now.
+    NoWarm { pid: u64, why: lookout.model.WarmOffer },
+    WarmSent { pid: u64 },
+    /// A sentence from action/ about a message that wasn't typed.
+    WarmRefused { text: str },
+}
+
+/// `own_pane` "" means Lookout is not running inside tmux.
+pub fn State.new(own_pane: str) -> State {
+    State {
+        own_pane: if own_pane.is_empty() { OwnPane.Outside } else { OwnPane.Inside },
+        loading: [],
+        progress: 0,
+        shown: .None,
+        seen: .None,
+        nobody: [],
+        files: Map.new<u64, Found>(),
+        proven: Map.new<u64, Vec<lookout.model.Layer>>(),
+        versions: lookout.model.VersionReport {},
+        built: no_rows(),
+        page: .Sessions,
+        trail: [],
+        cursor: .Nothing,
+        spot: 0,
+        scroll: 0,
+        side_scroll: 0,
+        side: .Right,
+        wording: .Plain,
+        privacy: .Open,
+        jump: .Idle,
+        warming: .None,
+        notice: .Nothing,
+        order: .None,
+        beat: 0,
+        columns: 80,
+        rows: 24,
+        drawn: std.sync.Atomic.new(0u64),
+    }
+}
+
+pub fn take_order(mut s: State) -> Option<lookout.model.Order> { std.mem.replace(mut s.order, .None) }
+
+/// Keys and new data must reckon with the window as it was drawn, or they scroll wrongly.
+priv fn take_size(mut s: State) {
+    let size = s.drawn.load(std.sync.Ordering.Relaxed)
+    if size == 0 { return }
+    s.drawn.store(0u64, std.sync.Ordering.Relaxed)
+    s.columns = size / 65536
+    s.rows = size % 65536
+}
+
+/// Sessions on screen, those needing the user first. Lent, never copied: a session holds whole
+/// logs, and every frame asks several times.
+priv fn sessions_of(s: State) -> view Vec<lookout.model.Session> {
+    if s.shown is .Some(snap) { snap.sessions } else { s.nobody }
+}
+
+priv fn find_session(s: State, pid: u64) -> Option<view lookout.model.Session> {
+    if s.shown is .Some(snap) {
+        for x in snap.sessions { if x.pid == pid { return .Some(x) } }
+    }
+    .None
+}
+
+priv fn find_helper(x: lookout.model.Session, id: str) -> Option<view lookout.model.Helper> {
+    for h in x.helpers { if h.id == id { return .Some(h) } }
+    .None
+}
+
+priv fn cursor_pid(s: State) -> Option<u64> {
+    match s.cursor {
+        .Nothing => .None,
+        .Session { pid } => .Some(pid),
+        .Helper { pid, id: _ } => .Some(pid),
+    }
+}
+
+/// The time of the look being shown.
+priv fn now_of(s: State) -> i64 { if s.shown is .Some(snap) { snap.taken_ns } else { 0 } }
+
+priv fn is_technical(s: State) -> bool {
+    match s.wording { .Technical => true, .Plain => false }
+}
+

@@ -1,0 +1,63 @@
+namespace lookout.reader
+
+test "only a tmux string ending in a pane number gives a pane" {
+    assert pane_of("work:@3.%12") == "%12"
+    assert pane_of("a%b:@1.%0") == "%0"
+    for bad in ["", "%", "work", "work:@3", "%x", "%1x", "%+1", "%-1", "% 1", "%1 "] { assert pane_of(bad) == "" }
+}
+
+test "project folder names turn everything but letters and digits into dashes" {
+    assert folder_slug("/home/a b/x_y.z-1") == "-home-a-b-x-y-z-1"
+    assert folder_slug("/tmp/é") == "-tmp--"
+}
+
+test "a session file with missing fields still reads" {
+    let e = parse_entry(std.bytes.of_str("{\"pid\":3}"))?
+    assert e.pid == 3
+    assert e.name == ""
+    assert e.pane == ""
+}
+
+test "session files that can't be read are reported and others are still listed" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h/.claude/sessions/9.json")?
+        std.sys.write_text("/h/.claude/sessions/1.json", "{\"pid\":1,\"name\":\"odd \\\" name ✓\"}")?
+        std.sys.write_text("/h/.claude/sessions/2.json", "{\"pid\":")?
+        std.sys.write_text("/h/.claude/sessions/3.key", "never opened")?
+        let unread: Vec<str> = []
+        let found = read_entries("/h", mut unread)?
+        assert found.len() == 1
+        assert found[0].name == "odd \" name ✓"
+        assert unread.len() == 2
+        assert list_entries("/h")?.len() == 1
+    }
+}
+
+test "a project is found by its guessed name or by searching" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h/.claude/projects/-w-a")?
+        std.sys.Fs.make_dir_all("/h/.claude/projects/hashed")?
+        std.sys.write_text("/h/.claude/projects/-w-a/s1.jsonl", "")?
+        std.sys.write_text("/h/.claude/projects/hashed/s2.jsonl", "")?
+        let unread: Vec<str> = []
+        assert find_project("/h", "/w/a", "s1", mut unread) == "/h/.claude/projects/-w-a"
+        assert find_project("/h", "/w/a", "s2", mut unread) == "/h/.claude/projects/hashed"
+        assert find_project("/h", "/w/a", "s3", mut unread) == ""
+        assert find_project("/nowhere", "/w/a", "s1", mut unread) == ""
+        assert unread.len() == 0
+    }
+}
+
+test "a missing helper note is normal and a broken one is reported" {
+    provide { std.sys.MemFs } {
+        let unread: Vec<str> = []
+        assert read_card("/gone.meta.json", mut unread).job == ""
+        assert unread.len() == 0
+        std.sys.write_text("/bad.meta.json", "{\"description\":")?
+        assert read_card("/bad.meta.json", mut unread).job == ""
+        assert unread.len() == 1
+        std.sys.write_text("/ok.meta.json", "{\"description\":\"d\",\"finished\":true,\"stoppedByUser\":true}")?
+        let card = read_card("/ok.meta.json", mut unread)
+        assert card.mark is .Finished
+    }
+}

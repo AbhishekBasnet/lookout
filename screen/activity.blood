@@ -1,0 +1,71 @@
+/// PURPOSE  Graphs of how much was done in each of the last ten minutes.
+/// WHY      Turning counts into bars is arithmetic, apart from the pages that show them.
+/// RULES    `pulse` has one count per minute, oldest first: tool calls by the session and its
+///          helpers (reader/look.blood). Call them "actions". An idle minute is drawn as a faint
+///          line, so silence is visible. It covers ten minutes only: never label it longer.
+/// EFFECTS  none
+namespace lookout.screen
+
+/// Wider bars look heavy and say nothing more.
+priv const WIDEST_BAR: u64 = 4
+
+priv fn bar_piece(eighths: u64) -> str {
+    ["", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"][std.num.min(eighths, 8)].clone()
+}
+
+priv fn busiest(pulse: Vec<u64>) -> u64 {
+    let top = 0u64
+    for n in pulse { top = std.num.max(top, n) }
+    top
+}
+
+priv fn actions_in(pulse: Vec<u64>) -> u64 {
+    let total = 0u64
+    for n in pulse { total += n }
+    total
+}
+
+priv fn action_words(n: u64) -> str { if n == 1 { "1 action" } else { "$n actions" } }
+
+/// One column per minute. `top` is the count that fills the height; pass the busiest minute of
+/// all sessions, so that bars in different cards can be compared.
+///
+/// `sparkline([0, 2, 5, 9], 9)` draws `▁▂▅█`
+priv fn sparkline(pulse: Vec<u64>, top: u64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for n in pulse {
+        // The shortest bar means "nothing", so any action at all is at least one step taller.
+        let step = if n == 0 { 1 } else { 2 + std.num.min(n, top) * 6 / std.num.max(top, 1) }
+        out.push(span(bar_piece(step), if n == 0 { edge_ink() } else { graph_ink() }))
+    }
+    out
+}
+
+/// Wide bars `rows` high over a labelled time line; one row more than `rows` in all.
+///
+/// `activity_chart([0, 3, 6, 0], 12, 2)` draws, without the axis:
+/// ```
+///       ██
+/// ▁▁ ██ ██ ▁▁
+/// ```
+priv fn activity_chart(pulse: Vec<u64>, width: u64, rows: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    if pulse.is_empty() || width < pulse.len() * 2 { return out }
+    let slot = std.num.min(width / pulse.len(), WIDEST_BAR + 1)
+    let top = std.num.max(busiest(pulse), 1)
+    for r in 0..rows {
+        let below = (rows - 1 - r) * 8
+        let spans: Vec<Span> = []
+        for n in pulse {
+            let height = if n == 0 { 0 } else { std.num.max(n * rows * 8 / top, 2) }
+            let here = height - std.num.min(height, below)
+            let idle = n == 0 && below == 0
+            let piece = if idle { "▁" } else if here == 0 { " " } else { bar_piece(here) }
+            spans.push(span("${repeated(piece, slot - 1)} ", if idle { edge_ink() } else { graph_ink() }))
+        }
+        out.push(line(spans))
+    }
+    let used = slot * pulse.len() - 1
+    out.push(line(spread([span("${pulse.len()} min ago", faint_ink())], [span("now", faint_ink())], used)))
+    out
+}

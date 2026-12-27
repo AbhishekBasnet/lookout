@@ -1,0 +1,98 @@
+/// PURPOSE  The right-hand pane: a summary of the selected session. Its sections about helpers,
+///          activity and what happened are used by the session's own page too.
+/// WHY      Reading the summary first should make the full page feel familiar.
+/// RULES    No conversation text here: that is only for the session's own page.
+/// EFFECTS  none
+namespace lookout.screen
+
+priv const FEWEST_STEPS: u64 = 5
+priv const TALL_PANE: u64 = 34
+
+priv fn detail_panel(s: State, x: lookout.model.Session) -> Panel {
+    Panel {
+        title: x.name.clone(),
+        note: badge_spans(session_badge(x.state, s.beat)),
+        foot: x.folder.clone(),
+        focus: .Elsewhere,
+    }
+}
+
+/// `rows` is how many fit, so that the story of what happened can fill what is left.
+priv fn detail_lines(s: State, x: lookout.model.Session, width: u64, rows: u64) -> Vec<Line> {
+    let out: Vec<Line> = [blank()]
+    append(mut out, state_lines(s, x, width))
+    if x.log_found {
+        out.push(cache_line(x, width))
+        append(mut out, keep_warm_rows(x, now_of(s), width))
+    }
+    append(mut out, spend_facts(x, width))
+    out.push(blank())
+    append(mut out, helper_section(s, x, width))
+    append(mut out, activity_section(x, width, rows))
+    let left = rows - std.num.min(rows, out.len() + 1)
+    append(mut out, story_section(s, x, width, std.num.max(left, FEWEST_STEPS)))
+    out
+}
+
+/// What it wants, is doing or did last, and what that means for the reader.
+priv fn state_lines(s: State, x: lookout.model.Session, width: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for l in wrapped(session_now(x, is_technical(s)), text_ink(), 0, width) { out.push(line([strong(l.spans[1].text, text_ink())])) }
+    append(mut out, wrapped(state_sentence(x, now_of(s)), soft_ink(), 0, width))
+    append(mut out, unreadable_note(x.facts.bad_lines, width))
+    out
+}
+
+priv fn unreadable_note(bad_lines: u64, width: u64) -> Vec<Line> {
+    if bad_lines == 0 { return [] }
+    wrapped("Some of this activity couldn't be read ($bad_lines lines).", trouble_ink(), 0, width)
+}
+
+priv fn helper_section(s: State, x: lookout.model.Session, width: u64) -> Vec<Line> {
+    if x.helpers.is_empty() {
+        return [section("Helpers", if x.log_found { "none" } else { "can't see them" }, width), blank()]
+    }
+    let out: Vec<Line> = [section("Helpers", helper_summary(x), width)]
+    append(mut out, all_helper_rows(s, x, .Plain, "", width))
+    out.push(blank())
+    out
+}
+
+/// Only the states that occur, so one helper reads "1 working".
+priv fn helper_summary(x: lookout.model.Session) -> str {
+    let working = 0u64
+    let quiet = 0u64
+    let done = 0u64
+    let over = 0u64
+    for h in x.helpers {
+        match h.state {
+            .Working => { working += 1 },
+            .Quiet => { quiet += 1 },
+            .Finished => { done += 1 },
+            .Stopped => { over += 1 },
+            .Ended => { over += 1 },
+        }
+    }
+    let out = ""
+    for (n, word) in [(working, "working"), (quiet, "quiet"), (done, "finished"), (over, "stopped or ended")] {
+        if n > 0 { out.push("${if out.is_empty() { "" } else { " · " }}$n $word") }
+    }
+    out
+}
+
+priv fn activity_section(x: lookout.model.Session, width: u64, rows: u64) -> Vec<Line> {
+    if !x.log_found { return [] }
+    let n = actions_in(x.pulse)
+    let out: Vec<Line> = [section("Last 10 minutes", if n == 0 { "nothing" } else { action_words(n) }, width)]
+    if n > 0 { append(mut out, activity_chart(x.pulse, width, if rows >= TALL_PANE { 3 } else { 2 })) }
+    out.push(blank())
+    out
+}
+
+priv fn story_section(s: State, x: lookout.model.Session, width: u64, most: u64) -> Vec<Line> {
+    if !x.log_found { return [] }
+    let out: Vec<Line> = [section("What happened", "", width)]
+    let story = moments_of(s, x.facts, unfinished_of_session(s, x), most)
+    append(mut out, if story.is_empty() { [one("Nothing yet.", faint_ink())] } else { timeline(story, width) })
+    out
+}

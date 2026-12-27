@@ -1,0 +1,168 @@
+namespace lookout.screen
+
+priv const MINUTE_NS: i64 = 60000000000
+
+/// A resting session with everything known, whose last reply asks something.
+priv fn full_session() -> lookout.model.Session {
+    let x = a_session(1, "Garden", .Resting, [a_helper("h1", "Find slow pages", .Finished, "Reading gallery.ts", true), a_helper("h2", "Compare libraries", .Ended, "Searching the web", true)])
+    x.facts.steps = [a_step("Changing styles.css", 1500, true)]
+    x.facts.talk = lookout.model.Talk { asked: "Make the photo page load faster", asked_ns: NOW_NS - 40 * MINUTE_NS, reply: "The photo page now loads small pictures first.", question: "Shall I do the same for the albums?", reply_ns: NOW_NS - 18 * MINUTE_NS }
+    x.facts.saved = .Since { at_ns: NOW_NS - 18 * MINUTE_NS, keep: .OneHour }
+    x.facts.context = 182000
+    x.facts.setup = lookout.model.Setup { model: "claude-made-up", effort: "high", branch: "photo-speed", version: "2.1.358" }
+    x.cache = .Warm(2520)
+    x.size = .Long
+    x
+}
+
+priv fn on_page(move x: lookout.model.Session) -> State {
+    let s = started([move x])
+    key(mut s, terminal.KEY_RIGHT)
+    s
+}
+
+priv fn resized(mut s: State, cols: u32, rows: u32) { let _ = on_key(mut s, terminal.Event.Resize { cols, rows, width: 0, height: 0, inband: false }) }
+
+test "the page says what was asked and answered, the cache, the size and what happened" {
+    let text = screen_at(on_page(full_session()), 100, 70)
+    for part in ["Garden", "○ Resting", "Its last reply ends with a question.", "You asked", "40 min ago", "Make the photo page load faster",
+        "Claude's last reply", "18 min ago", "Shall I do the same for the albums?", "Warm, about 42 min left", "cache is an estimate",
+        "Long, about 182k tokens", "Find slow pages", "Last 10 minutes", "What happened", "Changing styles.css"] { assert shows(text, part) }
+    assert !shows(text, "claude-made-up")
+}
+
+test "at 80 by 24 the question, the cache and the cost are in sight without scrolling" {
+    let text = screen_at(on_page(full_session()), 80, 24)
+    assert shows(text, "Shall I do the same") && shows(text, "Warm, about 42 min left")
+    assert shows(text, "1.2M in, 2.0k out, about $$3.57")
+}
+
+test "they stay in sight with long texts and a warning taking a row" {
+    let x = full_session()
+    x.facts.talk.asked = std.text.repeat("Make the photo page load faster. ", 12)
+    x.facts.talk.reply = std.text.repeat("The photo page now loads small pictures first. ", 12)
+    x.facts.talk.question = std.text.repeat("Shall I do the same for the albums? ", 9)
+    x.warnings = [lookout.model.TabWarning { tab: 2, first: "one", second: "two", at_ns: NOW_NS, no_tab: false }]
+    let text = screen_at(on_page(x), 80, 24)
+    assert shows(text, "Shall I do the same") && shows(text, "Warm, about 42 min left") && shows(text, "about $$3.57")
+}
+
+test "a wide window puts deciding on the left and work on the right" {
+    let rows = screen_at(on_page(full_session()), 160, 50).split("\n")
+    let side_by_side = false
+    for row in rows { if shows(row, "╭─ Garden") && shows(row, "╭─ Helpers and activity") { side_by_side = true } }
+    assert side_by_side
+}
+
+test "details add the model, effort, branch and version, and hiding covers the branch" {
+    let s = on_page(full_session())
+    key(mut s, 'd')
+    let text = screen_at(s, 100, 70)
+    for part in ["claude-made-up", "high", "photo-speed", "2.1.358"] { assert shows(text, part) }
+    key(mut s, 'h')
+    assert !shows(screen_at(s, 100, 70), "photo-speed") && shows(screen_at(s, 100, 70), "claude-made-up")
+}
+
+test "a reply to an earlier request is not shown as the answer" {
+    let x = full_session()
+    x.state = .Working
+    x.facts.talk.asked_ns = NOW_NS - MINUTE_NS
+    let text = screen_at(on_page(x), 100, 70)
+    assert shows(text, "You asked") && !shows(text, "Claude's last reply") && !shows(text, "ends with a question")
+}
+
+test "with nothing known the page makes no claims" {
+    let bare = a_session(1, "Garden", .Unknown, [])
+    bare.log_found = false
+    bare.facts = lookout.model.LogFacts {}
+    bare.pulse = []
+    bare.name = ""
+    bare.folder = ""
+    for (cols, rows) in [(80u16, 24u16), (160u16, 50u16)] {
+        let text = screen_at(on_page(bare.clone()), cols, rows)
+        assert shows(text, "I can see this session but not its activity") && shows(text, "Not known")
+        for part in ["You asked", "last reply", "Size", "Last 10 minutes", "What happened"] { assert !shows(text, part) }
+    }
+}
+
+test "text without words says what it might have been" {
+    let x = full_session()
+    x.facts.talk = lookout.model.Talk { asked_ns: 5, reply_ns: 6 }
+    let text = screen_at(on_page(x), 100, 50)
+    assert shows(text, "No text, perhaps a picture.") && shows(text, "Only code. Go to the session to read it.")
+}
+
+test "a reply that is one question is shown once" {
+    let x = full_session()
+    x.facts.talk.reply = x.facts.talk.question.clone()
+    let text = screen_at(on_page(x), 100, 50)
+    assert !shows(std.text.split_once(text, "Shall I do")?.after, "Shall I do")
+}
+
+test "waiting for helpers and a usage limit are said calmly" {
+    let x = full_session()
+    x.facts.awaited_helpers = 2
+    assert shows(screen_at(on_page(x.clone()), 100, 50), "Waiting for 2 helpers; it should carry on by itself.")
+    x.facts.limit_ends_ns = NOW_NS + 130 * MINUTE_NS
+    assert shows(screen_at(on_page(x.clone()), 100, 50), "Paused: you've reached your Claude usage limit. It resets in 2 hr 10 min.")
+    x.facts.limit_ends_ns = NOW_NS - MINUTE_NS
+    assert !shows(screen_at(on_page(x), 100, 50), "usage limit")
+}
+
+test "conversation text is only on the session's page, and hiding covers it there" {
+    let x = full_session()
+    x.facts.talk.asked = "zzasked"
+    x.facts.talk.reply = "zzreply"
+    x.facts.talk.question = "zzquestion?"
+    let s = started([x, a_session(2, "Shop", .NeedsYou, [])])
+    for technical in [false, true] {
+        if technical { key(mut s, 'd') }
+        for page in 0..4u64 {
+            update(mut s, if page == 3 { lookout.model.Msg.PickHelper("h1") } else { lookout.model.Msg.PickTab(page) })
+            if page == 0 { select_session(mut s, 1) }
+            for (cols, rows) in [(80u16, 24u16), (160u16, 60u16)] { assert !shows(screen_at(s, cols, rows), "zz") }
+        }
+    }
+    open_session(mut s, 1)
+    assert shows(screen_at(s, 100, 60), "zzasked") && shows(screen_at(s, 100, 60), "zzreply") && shows(screen_at(s, 100, 60), "zzquestion?")
+    key(mut s, 'h')
+    for (cols, rows) in [(80u16, 24u16), (100u16, 60u16), (160u16, 60u16)] {
+        assert !shows(screen_at(s, cols, rows), "zz") && shows(screen_at(s, cols, rows), "(hidden)")
+    }
+}
+
+test "hostile text on the page never reaches the terminal" {
+    let x = full_session()
+    x.facts.talk = lookout.model.Talk { asked: NASTY.clone(), asked_ns: 1, reply: NASTY.clone(), question: NASTY.clone(), reply_ns: 2 }
+    x.facts.setup = lookout.model.Setup { model: NASTY.clone(), effort: NASTY.clone(), branch: NASTY.clone(), version: NASTY.clone() }
+    let s = on_page(x)
+    assert_harmless(s)
+    key(mut s, 'd')
+    assert_harmless(s)
+}
+
+test "the page draws and scrolls to its end at every size" {
+    let x = full_session()
+    x.facts.talk.asked = std.text.repeat("Räume die 写真 auf, bitte. ", 24)
+    x.facts.talk.reply = std.text.repeat("長い返事 and a longwordwithoutanyspaces ", 15)
+    x.facts.steps = []
+    for i in 0..30i64 { x.facts.steps.push(a_step("Step $i of it", 3000 - i, true)) }
+    for (cols, rows) in [(20u16, 5u16), (79u16, 24u16), (80u16, 24u16), (100u16, 30u16), (129u16, 40u16), (130u16, 24u16), (160u16, 50u16), (240u16, 60u16)] {
+        let s = on_page(x.clone())
+        resized(mut s, cols.to_u32(), rows.to_u32())
+        assert cols != 80 || shows(screen_at(s, cols, rows), "↓ more")
+        // Each panel to its own end. With one panel Tab does nothing.
+        for _ in 0..2 {
+            for _ in 0..12 { key(mut s, terminal.KEY_PAGE_DOWN) }
+            key(mut s, terminal.KEY_TAB)
+        }
+        let text = screen_at(s, cols, rows)
+        for row in text.split("\n") { assert columns_of(row) <= cols.to_u64() }
+        assert cols < 80 || (shows(text, "Step 0 of it") && !shows(text, "↓ more"))
+        for _ in 0..2 {
+            for _ in 0..12 { key(mut s, terminal.KEY_PAGE_UP) }
+            key(mut s, terminal.KEY_TAB)
+        }
+        assert s.scroll == 0 && s.side_scroll == 0
+    }
+}

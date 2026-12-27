@@ -1,0 +1,99 @@
+/// PURPOSE  The two rows at the top of every page: name, tabs and counts, then the
+///          needs-you bar, or else a quiet line with any warning about Claude Code's version.
+/// WHY      They answer "is anything wrong?" in one second, wherever you are.
+/// RULES    The needs-you bar is the only filled bright thing on the screen.
+///          Never claim that nothing needs the user unless every session could be seen.
+/// EFFECTS  none
+namespace lookout.screen
+
+priv fn chip(mut v: tui.View<lookout.model.Msg>, text: str, ink: tui.Color, back: tui.Color, move tap: Tap) {
+    v.text(text, tui.TextOptions { foreground: ink, background: back, bold: true })
+    if message_of(tap) is .Some(m) { v.on_click(m.clone()) }
+}
+
+priv fn paint_header(mut v: tui.View<lookout.model.Msg>, s: State, width: u64) {
+    let current: u64 = match s.page { .Sessions => 0, .Session { pid: _ } => 0, .Helper { pid: _, id: _ } => 0, .Closed => 0, .Browser => 1, .Help => 2 }
+    let labels = [" Sessions ", " Browser ", " Help "]
+    let warned = warning_count(sessions_of(s)) > 0
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), background: panel_color() }) { mut v =>
+        let used = 11u64
+        v.text(" LOOKOUT   ", tui.TextOptions { foreground: press_ink(), background: panel_color(), bold: true })
+        for i in 0..3u64 {
+            used += columns_of(labels[i])
+            let ground = if i == current { selected_color() } else { panel_color() }
+            chip(mut v, labels[i], if i == current { text_ink() } else { faint_ink() }, ground, .Tab { index: i })
+            if i == 1 && warned {
+                used += 2
+                chip(mut v, "▲ ", trouble_ink(), ground, .Tab { index: i })
+            }
+        }
+        v.spacer(.Fill, .Fixed(1))
+        paint_spans(mut v, state_counts(sessions_of(s), width - std.num.min(width, used + 1)), panel_color())
+    }
+}
+
+/// "◆ 1 needs you  ◐ 2 working  ○ 1 resting"; states that do not fit are left out, last first.
+priv fn state_counts(sessions: Vec<lookout.model.Session>, width: u64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let states: Vec<lookout.model.SessionState> = [.NeedsYou, .Working, .Resting, .Unknown]
+    for state in states {
+        let n = 0u64
+        for x in sessions { if x.state == state { n += 1 } }
+        let look = session_badge(state, 0)
+        let word = match state { .NeedsYou => if n == 1 { "needs you" } else { "need you" }, .Working => "working", .Resting => "resting", .Unknown => "unknown" }
+        let part = "${look.glyph} $n $word  "
+        if n > 0 && spans_width(out) + columns_of(part) <= width { out.push(strong(part, look.ink)) }
+    }
+    out
+}
+
+/// `first` has waited longest; `waiting` counts it too.
+priv fn banner_words(first: lookout.model.Session, waiting: u64, width: u64) -> str {
+    let more = if waiting > 1 { " and ${waiting - 1} more" } else { "" }
+    let why = lookout.model.waiting_words(first.waiting_for)
+    let tail = " ${if why == "needs you" { "needs you" } else if why == "waiting for your OK" { "is waiting for your OK" } else { why }} (${lookout.model.age_words(first.state_age_s)})$more"
+    let room = if width > columns_of(tail) + 8 { width - columns_of(tail) } else { 8 }
+    "${shorten_name(first.name, room)}$tail"
+}
+
+/// True only when every session was read and has a known state, and none is waiting.
+priv fn all_clear(s: State) -> bool {
+    let .Some(snap) = s.shown else { return false }
+    if snap.sessions.is_empty() || !snap.problem.is_empty() || !snap.unread.is_empty() { return false }
+    for x in snap.sessions { if x.state is .NeedsYou | .Unknown { return false } }
+    true
+}
+
+/// The second row when nobody is waiting and Claude Code is untested: the warning sits at the
+/// right and gives way to `words`. Someone waiting takes the whole row; Help still says it.
+priv fn paint_warned(mut v: tui.View<lookout.model.Msg>, s: State, words: str, width: u64) {
+    let (glyph, ink) = version_mark(s)
+    // Three columns keep it apart from `words`, and one is left after the last word.
+    let room = width - std.num.min(width, columns_of(words) + columns_of(glyph) + 4)
+    let whole = version_warning(s)
+    let said = if columns_of(whole) <= room { whole } else { shorten(narrow_version_warning(s), room) }
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), background: background() }) { mut v =>
+        v.text(words, tui.TextOptions { foreground: faint_ink(), background: background() })
+        v.spacer(.Fill, .Fixed(1))
+        chip(mut v, "$glyph$said", ink, background(), .Tab { index: 2 })
+        v.text(" ", tui.TextOptions { background: background() })
+    }
+}
+
+priv fn paint_banner(mut v: tui.View<lookout.model.Msg>, s: State, width: u64) {
+    let waiting = needy(s)
+    let longest: Option<view lookout.model.Session> = if waiting.is_empty() { .None } else { find_session(s, waiting[0]) }
+    let .Some(first) = longest else {
+        let words = if all_clear(s) { " ✓ Nothing needs you right now" } else { "" }
+        if version_warning(s).is_empty() { return paint_line(mut v, one(words, faint_ink()), width, background()) }
+        return paint_warned(mut v, s, words, width)
+    }
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), background: needs_ink() }) { mut v =>
+        let pid = first.pid
+        let words = " ◆ Needs you: ${banner_words(first, waiting.len(), width - 34)}"
+        chip(mut v, shorten(words, width - 16), background(), needs_ink(), .Session { pid })
+        v.spacer(.Fill, .Fixed(1))
+        chip(mut v, " N  Show me ", needs_ink(), background(), .Session { pid })
+        v.text(" ", tui.TextOptions { background: needs_ink() })
+    }
+}

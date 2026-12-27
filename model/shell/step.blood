@@ -1,0 +1,151 @@
+/// PURPOSE  Read one character, or one quoted stretch, of a shell command.
+/// WHY      Apart from shell/lex.blood so each file stays small: this is the shell's grammar.
+/// EFFECTS  none
+namespace lookout.model
+
+/// Handles what starts at `i` and returns where to read on, always further than `i`.
+priv fn lex_step(mut l: Lex, s: str, i: u64) -> u64 {
+    let c = s.byte(i)
+    let n = at_byte(s, i + 1)
+    if c == '\\' {
+        if n != '\n' { l.put_range(s, i + 1, i + 2) }
+        return i + 2
+    }
+    if c == '\'' {
+        let end = find_byte_from(s, i + 1, '\'')
+        l.put_run(s, i + 1, end)
+        return end + 1
+    }
+    if c == '"' { return l.double_quoted(s, i + 1) }
+    if c == '$' { return l.dollar(s, i) }
+    if c == '`' { return l.tick(s, i) }
+    if c == ' ' || c == '\t' || c == '\r' {
+        l.end_word()
+        return i + 1
+    }
+    if c == '#' && !l.open { return find_byte_from(s, i, '\n') }
+    if c == '\n' {
+        l.end_cmd(.Next)
+        return l.take_bodies(s, i + 1)
+    }
+    if c == ';' {
+        l.end_cmd(.Next)
+        return i + 1
+    }
+    if c == '&' && n == '>' { return redirect(mut l, s, i + 1) }
+    if c == '&' {
+        if n == '&' { l.end_cmd(.Next); return i + 2 }
+        l.end_cmd(.Back)
+        return i + 1
+    }
+    if c == '|' {
+        if n == '|' { l.end_cmd(.Next); return i + 2 }
+        l.end_cmd(.Pipe)
+        return if n == '&' { i + 2 } else { i + 1 }
+    }
+    if c == '(' {
+        // `(( a > b ))` is arithmetic: its arrows write nothing.
+        if n == '(' && !l.open && l.cur.words.is_empty() { return close_paren(s, i + 1) + 1 }
+        l.end_cmd(.Open)
+        l.entering += 1
+        return i + 1
+    }
+    if c == ')' {
+        l.end_cmd(.Next)
+        // `()` closes what it just opened.
+        if l.entering > 0 { l.entering -= 1 } else if !l.cmds.is_empty() { l.cmds[l.cmds.len() - 1].leaves += 1 }
+        return i + 1
+    }
+    if c == '<' || c == '>' {
+        // Inside `[[ ]]` they compare.
+        if !l.cur.words.is_empty() && l.cur.words[0].text == "[[" {
+            l.put(c)
+            return i + 1
+        }
+        if n == '(' {
+            let end = close_paren(s, i + 2)
+            l.keep_sub(s, i + 2, end)
+            l.var = true
+            l.put('$')
+            return end + 1
+        }
+        if c == '>' { return redirect(mut l, s, i) }
+        return input(mut l, s, i)
+    }
+    if c == '*' || c == '?' { l.glob = true }
+    if !is_plain(c) {
+        l.put_range(s, i, i + 1)
+        return i + 1
+    }
+    let end = i + 1
+    while end < s.len() && is_plain(s.byte(end)) { end += 1 }
+    l.put_run(s, i, end)
+    // `share[1235].json` names several files. `[` on its own is the test command.
+    if holds_class(s, i, end) { l.glob = true }
+    end
+}
+
+priv fn holds_class(s: str, from: u64, to: u64) -> bool {
+    // Looks at this run only: searching on would make a long command slow.
+    let open = false
+    for i in from..to {
+        if s.byte(i) == '[' { open = true }
+        if open && s.byte(i) == ']' { return true }
+    }
+    false
+}
+
+/// A byte that never means anything to the shell, wherever it stands in a word.
+priv fn is_plain(c: u8) -> bool {
+    c > ' ' && c != '\\' && c != '\'' && c != '"' && c != '$' && c != '`' && c != '#' && c != ';' && c != '&' && c != '|' && c != '(' && c != ')' && c != '<' && c != '>' && c != '*' && c != '?'
+}
+
+/// Drops a file number such as the 2 in `2>`.
+priv fn drop_number(mut l: Lex) {
+    if !l.open { return }
+    let digits = true
+    for b in l.buf.view_of() { if b < '0' || b > '9' { digits = false } }
+    if digits && l.expect == .Arg {
+        l.buf.clear()
+        l.open = false
+    } else {
+        l.end_word()
+    }
+}
+
+/// `i` is at a `>`.
+priv fn redirect(mut l: Lex, s: str, i: u64) -> u64 {
+    drop_number(mut l)
+    let n = at_byte(s, i + 1)
+    if n == '>' {
+        l.expect = .Append
+        return i + 2
+    }
+    if n == '&' {
+        // `2>&1` copies a stream; `>& file` writes one.
+        let j = i + 2
+        while at_byte(s, j) >= '0' && at_byte(s, j) <= '9' || at_byte(s, j) == '-' { j += 1 }
+        if j > i + 2 { return j }
+        l.expect = .Write
+        return j
+    }
+    l.expect = .Write
+    if n == '|' { i + 2 } else { i + 1 }
+}
+
+/// `i` is at a `<`.
+priv fn input(mut l: Lex, s: str, i: u64) -> u64 {
+    drop_number(mut l)
+    if at_byte(s, i + 1) != '<' {
+        l.expect = .Read
+        return i + 1
+    }
+    if at_byte(s, i + 2) == '<' {
+        l.expect = .Text
+        return i + 3
+    }
+    let d = heredoc_delim(s, i + 2)
+    let next = d.next
+    if !d.word.is_empty() { l.waiting.push(Waiting { cmd: l.cmds.len(), delim: move d }) }
+    next
+}

@@ -1,0 +1,177 @@
+namespace lookout.reader
+
+priv const MINUTE: i64 = 60000000000
+
+priv fn sent(id: str, minute: u64, parts: str) -> str {
+    "{\"type\":\"api-request\",\"id\":\"$id\",\"timestamp\":\"2026-01-01T00:0$minute:00Z\",\"cacheControl\":$parts}\n"
+}
+
+priv fn hour() -> str { "[{\"path\":[\"system\"],\"value\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]" }
+
+/// A reply with `extra` in its usage, half a minute into `minute`.
+priv fn replied(id: str, request: str, minute: u64, extra: str) -> str {
+    "{\"type\":\"assistant\",\"timestamp\":\"2026-01-01T00:0$minute:30Z\",\"requestRef\":\"$request\",\"message\":{\"id\":\"$id\",\"model\":\"m\",\"usage\":{\"input_tokens\":1,\"cache_read_input_tokens\":20,\"cache_creation_input_tokens\":300,\"output_tokens\":5$extra},\"content\":[]}}\n"
+}
+
+priv fn failed(extra: str) -> str {
+    "{\"type\":\"assistant\",\"timestamp\":\"2026-01-01T00:09:00Z\",\"isApiErrorMessage\":true$extra,\"message\":{\"id\":\"e\",\"model\":\"<synthetic>\",\"stop_reason\":\"stop_sequence\",\"usage\":{\"input_tokens\":0},\"content\":[{\"type\":\"text\",\"text\":\"Error\"}]}}\n"
+}
+
+priv fn notice(kind: str, extra: str) -> str { "{\"type\":\"system\",\"subtype\":\"$kind\"$extra}\n" }
+
+priv fn main_facts(log: str) -> lookout.model.LogFacts {
+    let f = lookout.model.LogFacts {}
+    let seen = no_ids()
+    let _ = read_lines(std.bytes.of_str(log), MAIN_SESSION, mut f, mut seen)
+    f
+}
+
+priv fn at(minute: i64) -> i64 { time_of("2026-01-01T00:00:00Z") + minute * MINUTE }
+
+test "the countdown starts when the answered request was sent" {
+    let f = main_facts("${sent("r1", 1, hour())}${replied("m1", "r1", 1, "")}")
+    assert f.saved == .Since { at_ns: at(1), keep: .OneHour }
+    assert f.context == 321
+    assert f.bad_lines == 0
+}
+
+test "a request without a reply does not restart the countdown" {
+    let log = "${sent("r1", 1, hour())}${replied("m1", "r1", 1, "")}${sent("r2", 5, hour())}"
+    assert main_facts(log).saved == .Since { at_ns: at(1), keep: .OneHour }
+    assert main_facts("$log${failed("")}").saved == .Since { at_ns: at(1), keep: .OneHour }
+    assert main_facts("$log${failed("")}").context == 321
+}
+
+test "a reply is matched to its own request even when a newer one was sent" {
+    let f = main_facts("${sent("r1", 1, hour())}${sent("r2", 5, hour())}${replied("m1", "r1", 5, "")}")
+    assert f.saved == .Since { at_ns: at(1), keep: .OneHour }
+}
+
+test "a request that names no time is kept five minutes" {
+    let parts = "[{\"value\":{\"type\":\"ephemeral\"}}]"
+    let f = main_facts("${sent("r1", 1, parts)}${replied("m1", "r1", 1, "")}")
+    assert f.saved == .Since { at_ns: at(1), keep: .FiveMinutes }
+}
+
+test "a request with no marked part or an unheard of time is not known" {
+    for parts in ["[]", "null", "\"x\"", "[{\"value\":{\"ttl\":\"9d\"}}]"] {
+        let f = main_facts("${sent("r1", 1, parts)}${replied("m1", "r1", 1, "")}")
+        assert f.saved == .Since { at_ns: at(1), keep: .NotKnown }
+        assert f.bad_lines == 0
+    }
+}
+
+test "without request lines the reply's own count and time are used" {
+    let half = MINUTE / 2
+    let long = ",\"cache_creation\":{\"ephemeral_1h_input_tokens\":300,\"ephemeral_5m_input_tokens\":0}"
+    let short = ",\"cache_creation\":{\"ephemeral_1h_input_tokens\":0,\"ephemeral_5m_input_tokens\":300}"
+    assert main_facts(replied("m1", "", 2, long)).saved == .Since { at_ns: at(2) + half, keep: .OneHour }
+    assert main_facts(replied("m1", "gone", 2, short)).saved == .Since { at_ns: at(2) + half, keep: .FiveMinutes }
+    assert main_facts(replied("m1", "", 2, "")).saved == .Since { at_ns: at(2) + half, keep: .NotKnown }
+    let read_only = "${replied("m1", "", 2, long)}${replied("m2", "", 4, "")}"
+    assert main_facts(read_only).saved == .Since { at_ns: at(4) + half, keep: .OneHour }
+}
+
+test "a request without a time falls back to the reply's" {
+    let odd = "{\"type\":\"api-request\",\"id\":\"r1\",\"cacheControl\":${hour()}}\n"
+    assert main_facts("$odd${replied("m1", "r1", 3, "")}").saved == .Since { at_ns: at(3) + MINUTE / 2, keep: .NotKnown }
+}
+
+test "shortening ends the countdown until the next answered request" {
+    let log = "${sent("r1", 1, hour())}${replied("m1", "r1", 1, "")}${notice("compact_boundary", ",\"compactMetadata\":{\"postTokens\":900}")}"
+    assert main_facts(log).saved == .Shortened
+    assert main_facts(log).context == 900
+    log.push("${sent("r2", 6, hour())}${replied("m2", "r2", 6, "")}")
+    assert main_facts(log).saved == .Since { at_ns: at(6), keep: .OneHour }
+}
+
+test "helpers are awaited from the end of a turn until Claude is active again" {
+    let ended = "${replied("m1", "", 1, "")}${notice("turn_duration", ",\"pendingBackgroundAgentCount\":2")}"
+    assert main_facts(ended).awaited_helpers == 2
+    assert main_facts("$ended${sent("r2", 2, hour())}").awaited_helpers == 0
+    assert main_facts("$ended${replied("m2", "", 2, "")}").awaited_helpers == 0
+    assert main_facts("$ended${notice("turn_duration", "")}").awaited_helpers == 0
+}
+
+test "what Claude Code runs with is taken from the newest real reply" {
+    let line = "{\"type\":\"assistant\",\"effort\":\"high\",\"gitBranch\":\"main\",\"version\":\"2.1.358\",\"message\":{\"id\":\"a\",\"model\":\"made-up\",\"usage\":{\"input_tokens\":1},\"content\":[]}}\n"
+    let known = lookout.model.Setup { model: "made-up", effort: "high", branch: "main", version: "2.1.358" }
+    assert main_facts(line).setup == known
+    assert main_facts("$line${failed("")}").setup == known
+    assert main_facts(replied("b", "r", 1, "")).setup == lookout.model.Setup { model: "m" }
+}
+
+test "a usage limit is remembered until a reply gets through" {
+    let limit = failed(",\"quotaLimits\":{\"status\":\"rejected\",\"resetsAt\":1800000000}")
+    assert main_facts(limit).limit_ends_ns == 1800000000000000000
+    assert main_facts("$limit${replied("m1", "", 1, "")}").limit_ends_ns == 0
+    assert main_facts(failed(",\"quotaLimits\":{\"status\":\"allowed\",\"resetsAt\":1800000000}")).limit_ends_ns == 0
+    assert main_facts(failed("")).limit_ends_ns == 0
+}
+
+test "absurd numbers never trap" {
+    let huge = "18446744073709551615"
+    let f = main_facts(failed(",\"quotaLimits\":{\"status\":\"rejected\",\"resetsAt\":$huge}"))
+    assert f.limit_ends_ns == 0
+    let tokens = "{\"type\":\"assistant\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":$huge,\"cache_read_input_tokens\":$huge}}}\n"
+    assert main_facts(tokens).context == 18446744073709551615
+}
+
+test "a helper's log keeps no conversation and no countdown" {
+    let f = lookout.model.LogFacts {}
+    let log = "${sent("r1", 1, hour())}${replied("m1", "r1", 1, "")}${notice("turn_duration", ",\"pendingBackgroundAgentCount\":2")}"
+    let seen = no_ids()
+    let _ = read_lines(std.bytes.of_str(log), "A helper", mut f, mut seen)
+    assert f.saved == .Nothing
+    assert f.requests.len() == 0
+    assert f.awaited_helpers == 0
+    assert f.spend.written == 5
+}
+
+priv fn call_then(mark: str, error: bool) -> lookout.model.LogFacts {
+    let call = "{\"type\":\"assistant\",\"message\":{\"id\":\"m\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"Bash\",\"input\":{\"description\":\"Tidy up\"}}]}}\n"
+    let result = "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"content\":\"x\",\"is_error\":$error}]}$mark}\n"
+    main_facts("$call$result")
+}
+
+test "only a mark that a person refused becomes a no from you" {
+    let person = call_then(",\"toolDenialKind\":\"user-rejected\",\"toolDenialBeforeRun\":true,\"toolDenialByPerson\":true", true)
+    assert person.steps[0].refusal == .ByPerson
+    assert person.steps[0].done
+    assert lookout.model.last_words(person, false) == "You didn't let it run a command: Tidy up"
+}
+
+test "a call stopped with Esc or failed in any other way keeps its usual words" {
+    for mark in ["", ",\"toolDenialKind\":\"user-rejected\"", ",\"toolDenialKind\":\"user-rejected\",\"toolDenialBeforeRun\":true", ",\"toolDenialKind\":\"interrupted\"", ",\"toolDenialKind\":\"new\",\"toolDenialByPerson\":true"] {
+        assert lookout.model.last_words(call_then(mark, true), false) == "Running a command: Tidy up"
+    }
+}
+
+test "a call Claude Code turned down is not blamed on the person" {
+    for kind in ["permission-rule", "automode-blocked", "automode-unavailable"] {
+        let f = call_then(",\"toolDenialKind\":\"$kind\"", true)
+        assert lookout.model.last_words(f, false) == "Was not allowed to run a command: Tidy up"
+    }
+}
+
+priv fn mixed_log() -> str {
+    let log = "${sent("r1", 1, hour())}${replied("m1", "r1", 1, "")}${notice("compact_boundary", "")}"
+    log.push("${sent("r2", 3, hour())}${replied("m2", "r2", 3, "")}${notice("turn_duration", ",\"pendingBackgroundAgentCount\":1")}")
+    log.push(failed(",\"quotaLimits\":{\"status\":\"rejected\",\"resetsAt\":1800000000}"))
+    log
+}
+
+test "a log damaged anywhere is still read to its end" (seed: u64, mut t: std.Tape) {
+    let bytes = std.bytes.of_str(mixed_log())
+    for _ in 0..4 {
+        let spot = t.pick(bytes.len())
+        // A line's end is kept, or two lines become one.
+        if bytes[spot] != 10u8 { bytes[spot] = t.pick(256).to_u8() }
+    }
+    for b in std.bytes.of_str("\n${sent("end", 8, hour())}${replied("last", "end", 8, "")}") { bytes.push(b) }
+    let f = lookout.model.LogFacts {}
+    let seen = no_ids()
+    let _ = read_lines(bytes.view_of(), MAIN_SESSION, mut f, mut seen)
+    assert f.saved == .Since { at_ns: at(8), keep: .OneHour }
+    assert f.awaited_helpers == 0
+}

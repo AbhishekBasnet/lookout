@@ -1,0 +1,120 @@
+/// PURPOSE  Rules for the computer itself: processes, services, power, security, disks.
+/// WHY      These reach below the project, where mistakes are felt everywhere.
+/// EFFECTS  none
+namespace lookout.model
+
+priv const POWER: [str; 4] = ["shutdown", "reboot", "halt", "poweroff"]
+priv const GUARDS: [str; 6] = ["firewalld", "ufw", "apparmor", "selinux", "iptables", "nftables"]
+priv const SECURITY: [str; 7] = ["ufw", "iptables", "nft", "setenforce", "csrutil", "spctl", "firewall-cmd"]
+priv const SECURITY_OFF: str = "Turns off a security protection"
+priv const DISK_TOOLS: [str; 8] = ["fdisk", "sfdisk", "cfdisk", "parted", "gdisk", "sgdisk", "wipefs", "blkdiscard"]
+priv const ACCOUNTS: [str; 7] = ["su", "visudo", "passwd", "useradd", "userdel", "usermod", "chpasswd"]
+priv const KERNEL: [str; 4] = ["modprobe", "insmod", "rmmod", "sysctl"]
+priv const FIRMWARE: [str; 3] = ["flashrom", "fwupdmgr", "efibootmgr"]
+priv const DRIVES: [str; 4] = ["mount", "umount", "swapon", "swapoff"]
+
+priv fn system_rule(sh: Shell, run: Run, mut f: Found) -> bool {
+    let name: view str = run.name
+    let args: view [Word] = run.args.view_of()
+    let verb = first(args)
+    if name_in(name, POWER) {
+        f.touch(.System)
+        if !has(args, "-c") { f.danger("Turns off or restarts the computer") }
+    } else if name == "kill" || name == "killall" || name == "pkill" {
+        kill_rule(run, mut f)
+    } else if name == "tmux" || name == "screen" {
+        f.touch(.Programs)
+        if name_in(verb, ["ls", "list-sessions", "list-panes", "list-windows", "capture-pane", "display-message", "has-session"]) { f.changes = false }
+        if verb.starts_with("kill-") { f.careful("Stops running programs") }
+    } else if name == "systemctl" || name == "service" || name == "launchctl" {
+        service_rule(run, mut f)
+    } else if name == "journalctl" {
+        f.touch(.System)
+        f.changes = false
+    } else if name == "crontab" {
+        f.touch(.System)
+        if has(args, "-l") { f.changes = false } else { f.danger("Changes what the computer runs on a timer") }
+    } else if name_in(name, SECURITY) {
+        f.touch(.System)
+        if any_of(args, ["disable", "-F", "--flush", "flush", "0", "Permissive", "--master-disable", "--panic-off"]) { f.danger(SECURITY_OFF) }
+        else if any_of(args, ["status", "-L", "list", "--list-all", "-S"]) { f.changes = false }
+        else { f.careful("Changes the computer's security settings") }
+    } else {
+        return hardware_rule(sh, run, mut f)
+    }
+    true
+}
+
+priv fn hardware_rule(sh: Shell, run: Run, mut f: Found) -> bool {
+    let name: view str = run.name
+    let args: view [Word] = run.args.view_of()
+    let verb = first(args)
+    if name_in(name, DISK_TOOLS) || name.starts_with("mkfs") || name == "mkswap" {
+        f.touch(.Hardware)
+        if name_in(name, DISK_TOOLS) && any_of(args, ["-l", "--list", "print"]) { f.changes = false }
+        else if image_file_only(args) { f.careful("Formats a disk image file") }
+        else { f.danger("Formats or re-divides a disk, which erases it") }
+    } else if name == "dd" {
+        for a in args {
+            if a.text.starts_with("of=") { write_to(mut f, spot_of(sh, Word { text: a.text[3..a.text.len()].clone() }), true) }
+        }
+        f.touch(.Project)
+    } else if name == "diskutil" {
+        f.touch(.Hardware)
+        if verb.starts_with("erase") || verb == "partitionDisk" || verb == "zeroDisk" { f.danger("Formats or re-divides a disk, which erases it") }
+        else { f.changes = false }
+    } else if name_in(name, DRIVES) {
+        f.touch(.Hardware)
+        if args.is_empty() { f.changes = false } else { f.careful("Connects or disconnects a disk") }
+    } else if name_in(name, KERNEL) {
+        f.touch(.Hardware)
+        if name == "sysctl" && !has(args, "-w") && !mentions(args, "=") { f.changes = false } else { f.careful("Changes how the core of the system behaves") }
+    } else if name_in(name, FIRMWARE) {
+        f.touch(.Hardware)
+        if any_of(args, ["get-devices", "get-updates", "-v"]) || args.is_empty() { f.changes = false }
+        else { f.danger("Changes the computer's built-in startup software") }
+    } else if name_in(name, ACCOUNTS) {
+        f.touch(.Admin)
+        f.careful(if name == "su" { "Switches to another account" } else { "Changes who can use the computer" })
+        if name == "visudo" || name == "userdel" { f.danger("Changes who can control the computer") }
+    } else {
+        return false
+    }
+    true
+}
+
+/// A file that stands in for a disk, and no real device or unknown name beside it.
+priv fn image_file_only(args: [Word]) -> bool {
+    let image = false
+    for a in args {
+        if a.var || a.text.starts_with("/dev/") { return false }
+        for end in [".img", ".raw", ".iso", ".qcow2", ".bin"] { if a.text.ends_with(end) { image = true } }
+    }
+    image
+}
+
+priv fn kill_rule(run: Run, mut f: Found) {
+    f.touch(.Programs)
+    let args = run.args.clone()
+    if has(args, "-0") || has(args, "-l") { f.changes = false; return }
+    let everything = run.name == "kill" && args.len() > 1 && args[args.len() - 1].text == "-1"
+    if run.name == "pkill" && (has(args, "-u") || has(args, ".") || has(args, ".*")) { everything = true }
+    if run.name == "killall" && has(args, "-u") { everything = true }
+    if everything { f.danger("Stops every program you have running") } else { f.careful("Stops running programs") }
+}
+
+priv fn service_rule(run: Run, mut f: Found) {
+    let args: view [Word] = run.args.view_of()
+    f.touch(if has(args, "--user") { .Programs } else { .System })
+    let verb = first(args)
+    if run.name == "service" { verb = second(args) }
+    if verb.is_empty() || name_in(verb, ["status", "show", "cat", "list-units", "list-unit-files", "list-timers", "is-active", "is-enabled", "list", "print"]) {
+        f.changes = false
+        return
+    }
+    if name_in(verb, ["poweroff", "reboot", "halt", "kexec", "suspend", "hibernate"]) { f.danger("Turns off or restarts the computer") }
+    if name_in(verb, ["stop", "disable", "mask", "unload", "bootout"]) {
+        for g in GUARDS { if mentions(args, g) { f.danger(SECURITY_OFF) } }
+    }
+    f.careful("Starts, stops or changes a background service")
+}

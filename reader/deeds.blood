@@ -1,0 +1,74 @@
+/// PURPOSE  Keep what each tool call reached and ran, and settle it when its result arrives.
+/// WHY      The session page shows what agents did to the computer. LogFacts is copied into
+///          every Snapshot, so only the newest calls are kept. Their words, and those of the
+///          steps, are cleaned of secrets and capped here.
+/// RULES    A call is judged from what was asked for. A refused one never ran. A background
+///          command (`run_in_background`) gets its result at once, so it reads as done
+///          while it may still be running: its log does not reliably say when it ends.
+/// EFFECTS  none
+namespace lookout.reader
+
+priv const KEEP_DEEDS: u64 = 12
+priv const KEEP_RISKY: u64 = 12
+priv const LONGEST_SAY: u64 = 400
+
+/// The words kept for a call, in its step and in its deed alike.
+priv fn safe_phrase(say: lookout.model.Phrase) -> lookout.model.Phrase {
+    lookout.model.Phrase { plain: safe_text(say.plain, LONGEST_SAY), full: safe_text(say.full, LONGEST_SAY) }
+}
+
+/// One call as it is asked for: its deed is kept now, its files once the result says how it went.
+priv fn note_call(tool: str, input: lookout.model.ToolInput, id: str, at_ns: i64, folder: str, say: lookout.model.Phrase, mut f: lookout.model.LogFacts, mut acts: Acts) {
+    // Both answers at once, so that a command is taken apart only once.
+    let effects = lookout.model.effects_of(tool, input, folder)
+    let reach = effects.reach.clone()
+    if !reach.layers.is_empty() || !reach.kind.is_empty() {
+        keep_deed(lookout.model.Deed { call_id: id.clone(), at_ns, say: say.clone(), reach }, mut f)
+    }
+    // A shell command can fail half way, after touching things. The file tools do all or nothing.
+    wait_for_result(id, at_ns, effects.places.clone(), tool == "Bash", mut acts)
+}
+
+priv fn keep_deed(move d: lookout.model.Deed, mut f: lookout.model.LogFacts) {
+    if !(d.reach.risk is .Ordinary) {
+        f.risky.push(d.clone())
+        if f.risky.len() > KEEP_RISKY { let _ = f.risky.remove(least_wanted(f.risky)) ?? return }
+    }
+    f.deeds.push(d)
+    if f.deeds.len() > KEEP_DEEDS { let _ = f.deeds.remove(0) ?? return }
+}
+
+/// The oldest merely careful one, so that those never push out a dangerous one.
+priv fn least_wanted(risky: Vec<lookout.model.Deed>) -> u64 {
+    for i in 0..risky.len() { if risky[i].reach.risk is .Careful { return i } }
+    0
+}
+
+priv fn finish_deed(id: str, mut f: lookout.model.LogFacts, mut acts: Acts) {
+    for i in 0..f.deeds.len() { if f.deeds[i].call_id == id { f.deeds[i].done = true } }
+    for i in 0..f.risky.len() { if f.risky[i].call_id == id { f.risky[i].done = true } }
+    acts.answered.push(id.clone())
+}
+
+/// `failed` calls reported an error. A refusal is not also a failure: nothing was tried.
+priv fn fail_deeds(failed: Vec<str>, refusal: lookout.model.Refusal, mut f: lookout.model.LogFacts, mut acts: Acts) {
+    let broke = refusal is .NotRefused
+    for i in 0..f.deeds.len() {
+        if failed.contains(f.deeds[i].call_id) { f.deeds[i].failed = broke; f.deeds[i].refusal = refusal }
+    }
+    for i in 0..f.risky.len() {
+        if failed.contains(f.risky[i].call_id) { f.risky[i].failed = broke; f.risky[i].refusal = refusal }
+    }
+    for id in failed { settle_failed(id, broke, mut acts) }
+}
+
+/// Claude was stopped: whatever has no result will get none, and may have run only partly.
+priv fn stop_deeds(mut f: lookout.model.LogFacts, mut acts: Acts) {
+    for i in 0..f.deeds.len() { if !f.deeds[i].done { f.deeds[i].done = true; f.deeds[i].failed = true } }
+    for i in 0..f.risky.len() { if !f.risky[i].done { f.risky[i].done = true; f.risky[i].failed = true } }
+    let waiting: Vec<str> = []
+    for id in acts.pending.keys_view() { waiting.push(id.clone()) }
+    // Sorted, so that which of them counts as newest does not depend on the map.
+    waiting.sort()
+    for id in waiting { settle_failed(id, true, mut acts) }
+}

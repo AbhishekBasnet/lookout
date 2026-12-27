@@ -1,0 +1,70 @@
+/// PURPOSE  Find which Claude Code is installed and what its release notes say.
+/// WHY      Both are in Claude's own files, so nothing goes online.
+/// RULES    Runs once a second, so for a tested version it is one link read, and the long
+///          release notes are read only when the version changes, or once a minute until
+///          they are there: Claude Code fetches them some time after an update.
+/// EFFECTS  std.sys.Fs (reads only)
+namespace lookout.reader
+
+/// Call after each look. `last` is the report before, so that notes found once are kept.
+/// A missing file gives defaults, never an error.
+/// The version reported is the installed one, or the newest among open sessions if the link
+/// doesn't say. A session can run another version than the installed one: if that one is
+/// supported but a session runs an unsupported one, the newest such is reported instead.
+pub fn version_report(home: str, snap: lookout.model.Snapshot, last: lookout.model.VersionReport) -> lookout.model.VersionReport needs { std.sys.Fs } {
+    let installed = linked_version(home)
+    if installed.is_empty() { installed = newest_running(snap, false) }
+    if lookout.model.standing_of(installed) is .Tested | .OneBefore {
+        let other = newest_running(snap, true)
+        if !other.is_empty() { installed = other }
+    }
+    let standing = lookout.model.standing_of(installed)
+    let checks: Vec<lookout.model.Check> = []
+    let notes = lookout.model.Notes {}
+    match standing {
+        .Newer | .Older => {
+            checks = lookout.model.check_sessions(snap.sessions, installed)
+            notes = if last.installed == installed && (last.notes.found || !new_minute(snap.taken_ns)) { last.notes.clone() } else { read_notes(home, installed) }
+        }
+        .NotKnown | .Tested | .OneBefore => {}
+    }
+    lookout.model.VersionReport { installed, standing, checks, notes }
+}
+
+/// True for the looks in the first two seconds of a minute; looks are a little over a second
+/// apart, so each minute has at least one.
+priv fn new_minute(at_ns: i64) -> bool { at_ns / 1000000000 % 60 < 2 }
+
+/// ~/.local/bin/claude is a link to …/claude/versions/<version>. "" if it isn't.
+priv fn linked_version(home: str) -> str needs { std.sys.Fs } {
+    // No link, or a plain file there: another way of installing, not a fault.
+    let found = try std.sys.Fs.read_link(std.path.join(home, ".local/bin/claude"))
+    let target = found.ok() ?? ""
+    let parts = target.split("/")
+    if parts.is_empty() { return "" }
+    let name = parts[parts.len() - 1].clone()
+    if lookout.model.standing_of(name) is .NotKnown { "" } else { name }
+}
+
+/// The highest version an open session runs, or with `unsupported_only` the highest of those
+/// that would be warned about. "" if there is none.
+priv fn newest_running(snap: lookout.model.Snapshot, unsupported_only: bool) -> str {
+    let best = ""
+    for s in snap.sessions {
+        let v = s.facts.setup.version.clone()
+        let counts = match lookout.model.standing_of(v) {
+            .Older | .Newer => true,
+            .Tested | .OneBefore => !unsupported_only,
+            .NotKnown => false,
+        }
+        if counts && (best.is_empty() || lookout.model.newer_version(v, best)) { best = v }
+    }
+    best
+}
+
+priv fn read_notes(home: str, version: str) -> lookout.model.Notes needs { std.sys.Fs } {
+    try {
+        let raw = std.sys.Fs.read(std.path.join(home, ".claude/cache/changelog.md"))?
+        lookout.model.notes_that_matter(std.text.from_utf8_lossy(raw.view_of()), version)
+    } catch { std.sys.IoError { .. } => lookout.model.Notes {} }
+}

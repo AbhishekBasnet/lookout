@@ -1,0 +1,121 @@
+/// PURPOSE  Say which arguments of a command are files, and what is done to them.
+/// WHY      A flag, a search pattern or a `sed` script must not be listed as a file.
+/// RULES    A program not listed here names no files.
+/// EFFECTS  none
+/// TO ADD A PROGRAM  add it to a list below, and its options that take a value to `takes_value`.
+namespace lookout.model
+
+priv const READERS: [str; 24] = [
+    "cat", "head", "tail", "ls", "wc", "stat", "file", "du", "less", "more", "md5sum", "sha256sum", "nl", "od",
+    "xxd", "hexdump", "strings", "diff", "cmp", "tree", "realpath", "readlink", "source", ".",
+]
+
+/// The options of a program that take the next word as their value.
+priv fn takes_value(name: str) -> str {
+    match name {
+        "head" | "tail" => " -n -c ",
+        "grep" | "egrep" | "fgrep" | "rg" => " -e -f -m -A -B -C -d -g -t -T --include --exclude --exclude-dir --glob --type ",
+        "sed" => " -e -f -l ",
+        "awk" => " -f -F -v ",
+        "jq" => " --indent -f ",
+        "sort" => " -k -t -o -S -T ",
+        "cut" => " -d -f -c -b ",
+        "du" => " -d --max-depth ",
+        "stat" => " -c --format --printf ",
+        "tree" => " -L -I -P ",
+        "od" => " -A -t -N -j ",
+        "xxd" => " -l -s -c -g ",
+        "mkdir" => " -m ",
+        "truncate" => " -s -r ",
+        "touch" => " -d -t -r ",
+        "cp" | "mv" | "ln" => " -t -S ",
+        "install" => " -t -m -o -g -S ",
+        "shred" => " -n -s ",
+        "tar" => " -f -C -b --exclude ",
+        "unzip" => " -d -x -P ",
+        "zip" => " -x -i -P -b ",
+        _ => "",
+    }
+}
+
+/// The arguments that are neither options nor the value of one.
+priv fn file_args(name: str, args: [Word]) -> Vec<Word> {
+    let valued = takes_value(name)
+    let out: Vec<Word> = []
+    let skip = false
+    let plain = false
+    let pair = 0u64
+    for a in args {
+        let t: view str = a.text
+        if skip { skip = false; continue }
+        if pair > 0 { pair -= 1; continue }
+        // `jq --arg name value` takes two words.
+        if name == "jq" && (t == "--arg" || t == "--argjson" || t == "--slurpfile" || t == "--rawfile") { pair = 2; continue }
+        if !plain && t.len() > 1 && t.byte(0) == '-' {
+            if t == "--" { plain = true } else if !valued.is_empty() && valued.contains(" $t ") { skip = true }
+            continue
+        }
+        out.push(copy_word(a))
+    }
+    out
+}
+
+priv fn value_of(args: [Word], flag: str) -> Option<Word> {
+    for i in 0..args.len() { if args[i].text == flag && i + 1 < args.len() { return .Some(copy_word(args[i + 1])) } }
+    .None
+}
+
+priv fn note_args(sh: Shell, run: Run, mut seen: Seen) {
+    let name: view str = run.name
+    let args: view [Word] = run.args.view_of()
+    if name_in(name, READERS) {
+        for a in file_args(name, args) { name_place(sh, mut seen, a, .Looked, false) }
+    } else if name == "grep" || name == "egrep" || name == "fgrep" || name == "rg" || name == "sed" || name == "awk" || name == "jq" {
+        pattern_files(sh, run, mut seen)
+    } else if name == "rm" || name == "rmdir" || name == "unlink" || name == "shred" {
+        for a in file_args(name, args) { name_place(sh, mut seen, a, .Deleted, name == "rmdir") }
+    } else if name == "mkdir" {
+        for a in file_args(name, args) { name_place(sh, mut seen, a, .Changed, true) }
+    } else if name == "touch" || name == "tee" || name == "truncate" {
+        for a in file_args(name, args) { name_place(sh, mut seen, a, .Changed, false) }
+    } else if name == "cp" || name == "mv" || name == "ln" || name == "install" {
+        copy_places(sh, run, mut seen)
+    } else if name == "chmod" || name == "chown" || name == "chgrp" {
+        let ops = file_args(name, args)
+        // The first is the mode or the owner, unless the mode began with a dash.
+        let from = if name == "chmod" && any_of(args, ["-x", "-w", "-r", "-rw", "-rx", "-wx", "-rwx"]) { 0u64 } else { 1u64 }
+        for i in from..ops.len() { name_place(sh, mut seen, ops[i], .Changed, false) }
+    } else if name == "sort" || name == "uniq" || name == "cut" {
+        for a in file_args(name, args) { name_place(sh, mut seen, a, .Looked, false) }
+        if name == "sort" && value_of(args, "-o") is .Some(w) { name_place(sh, mut seen, w, .Changed, false) }
+    } else {
+        more_places(sh, run, mut seen)
+    }
+}
+
+/// `grep`, `sed`, `awk` and `jq`: the first word is what to do, not a file, unless a flag gave it.
+priv fn pattern_files(sh: Shell, run: Run, mut seen: Seen) {
+    let name: view str = run.name
+    let args: view [Word] = run.args.view_of()
+    let touch = if name == "sed" && edits_in_place(run) { Touch.Changed } else { Touch.Looked }
+    let given = has(args, "-f") || name != "awk" && name != "jq" && has(args, "-e")
+    if value_of(args, "-f") is .Some(w) { name_place(sh, mut seen, w, .Looked, false) }
+    let ops = file_args(name, args)
+    let from = if given { 0u64 } else { 1u64 }
+    for i in from..ops.len() {
+        if name == "awk" && is_assignment(ops[i].text) { continue }
+        name_place(sh, mut seen, ops[i], touch, false)
+    }
+}
+
+priv fn copy_places(sh: Shell, run: Run, mut seen: Seen) {
+    let args: view [Word] = run.args.view_of()
+    let ops = file_args(run.name, args)
+    if ops.is_empty() { return }
+    let source = if run.name == "mv" { Touch.Deleted } else { Touch.Looked }
+    let into = value_of(args, "-t")
+    let last = if into.is_some() || ops.len() == 1 { ops.len() } else { ops.len() - 1 }
+    for i in 0..last { name_place(sh, mut seen, ops[i], source, false) }
+    if into is .Some(w) { name_place(sh, mut seen, w, .Changed, true) }
+    else if ops.len() > 1 { name_place(sh, mut seen, ops[ops.len() - 1], .Changed, false) }
+}

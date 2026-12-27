@@ -1,0 +1,120 @@
+/// PURPOSE  Rules for shells, script languages, tests and builds.
+/// WHY      A shell runs what it is given, so that is judged too. A script file is not seen,
+///          so running one is never called safe, only ordinary.
+/// EFFECTS  none
+namespace lookout.model
+
+priv const SHELLS: [str; 6] = ["sh", "bash", "zsh", "dash", "fish", "ksh"]
+priv const BUILDERS: [str; 14] = ["make", "cmake", "ninja", "gcc", "g++", "clang", "rustc", "tsc", "javac", "mvn", "gradle", "gradlew", "webpack", "vite"]
+priv const TESTERS: [str; 7] = ["pytest", "vitest", "jest", "ctest", "mocha", "phpunit", "rspec"]
+
+/// The word after `flag`, which may be bundled as in `bash -lc`.
+priv fn code_after(args: [Word], letter: u8) -> Option<Word> {
+    for i in 0..args.len() {
+        let t: view str = args[i].text
+        // `-o pipefail` puts a word between the options.
+        if !t.starts_with("-") && !(i > 0 && args[i - 1].text == "-o") { return .None }
+        if t.len() >= 2 && t.byte(1) != '-' && t.byte(t.len() - 1) == letter && i + 1 < args.len() { return .Some(copy_word(args[i + 1])) }
+    }
+    .None
+}
+
+/// The script a shell or language is told to run, or "" if it takes its code from
+/// elsewhere. What follows `-` or `-c` is data for that code, not a script.
+priv fn script_file(args: [Word], shell: bool) -> str {
+    let skip = false
+    for a in args {
+        let t: view str = a.text
+        if skip { skip = false; continue }
+        if t == "-c" || t == "-" || t == "-s" { return "" }
+        if !shell && (t == "-e" || t == "-m" || t == "-p" || t == "--eval") { return "" }
+        if shell && t == "-o" { skip = true; continue }
+        if !t.starts_with("-") { return a.text.clone() }
+    }
+    ""
+}
+
+priv fn shell_rule(mut sh: Shell, run: Run, body: str, mut f: Found, depth: u64) -> bool {
+    if run.name == "eval" {
+        f.touch(.Project)
+        if f.downloads { f.danger(DOWNLOADED) }
+        let line = ""
+        for a in run.args {
+            line.push(a.text)
+            line.push(" ")
+        }
+        judge_line(mut sh, line, mut f, depth + 1)
+        return true
+    }
+    if run.name == "source" || run.name == "." {
+        f.is_a(.ShellScript)
+        f.touch(.Project)
+        if f.downloads { f.danger(DOWNLOADED) }
+        for a in run.args { if !a.var { touch_zone(mut f, spot_of(sh, a).zone) } }
+        return true
+    }
+    if run.name == "su" && code_after(run.args, 'c') is .Some(c) {
+        f.touch(.Admin)
+        f.careful("Runs with full control of the computer")
+        judge_line(mut sh, c.text, mut f, depth + 1)
+        return true
+    }
+    if !name_in(run.name, SHELLS) { return false }
+    f.touch(.Project)
+    let code = code_after(run.args, 'c')
+    if code is .Some(c) {
+        if f.downloads { f.danger(DOWNLOADED) }
+        judge_line(mut sh, c.text, mut f, depth + 1)
+        return true
+    }
+    f.is_a(.ShellScript)
+    let file = script_file(run.args, true)
+    if file.is_empty() {
+        f.stdin_runs = true
+        if !body.is_empty() { judge_line(mut sh, body, mut f, depth + 1) }
+    } else {
+        if f.downloads { f.danger(DOWNLOADED) }
+        touch_zone(mut f, spot_of(sh, Word { text: file }).zone)
+    }
+    true
+}
+
+priv fn language(name: str) -> Option<Sort> {
+    if name.starts_with("python") || name == "uv" || name == "ipython" { return .Some(.PythonScript) }
+    if name == "node" || name == "deno" || name == "tsx" || name == "ts-node" { return .Some(.NodeScript) }
+    if name == "ruby" || name == "perl" || name == "php" || name == "lua" || name == "osascript" { return .Some(.Script) }
+    .None
+}
+
+priv fn code_rule(sh: Shell, run: Run, body: str, mut f: Found) -> bool {
+    let name: view str = run.name
+    let args = run.args.clone()
+    let verb = first(args)
+    if name_in(name, TESTERS) { f.is_a(.Tests); f.touch(.Project); return true }
+    if name_in(name, BUILDERS) {
+        f.is_a(if name == "make" && (verb == "test" || verb == "check") { .Tests } else { .Build })
+        f.touch(.Project)
+        if name == "make" && verb == "install" { f.touch(.Software); f.careful("Installs software") }
+        return true
+    }
+    let .Some(sort) = language(name) else { return project_tool(run, mut f) }
+    if (has(args, "--version") || has(args, "-V")) && args.len() == 1 { f.changes = false; return true }
+    f.touch(.Project)
+    let module = ""
+    for i in 0..args.len() { if args[i].text == "-m" && i + 1 < args.len() { module = args[i + 1].text.clone() } }
+    if module == "pytest" || module == "unittest" { f.is_a(.Tests); return true }
+    if module == "pip" { pip_rule(args, mut f); return true }
+    f.is_a(sort)
+    if !body.is_empty() { script_hint(sh, body, mut f) }
+    if code_after(args, 'c') is .Some(w) { script_hint(sh, w.text, mut f) }
+    if code_after(args, 'e') is .Some(w) { script_hint(sh, w.text, mut f) }
+    let code = code_after(args, 'c').is_some() || code_after(args, 'e').is_some()
+    let file = script_file(args, false)
+    if !code && module.is_empty() && file.is_empty() {
+        f.stdin_runs = true
+        if f.downloads { f.danger(DOWNLOADED) }
+    } else if !file.is_empty() {
+        touch_zone(mut f, spot_of(sh, Word { text: file }).zone)
+    }
+    true
+}

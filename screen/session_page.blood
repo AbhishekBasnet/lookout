@@ -1,0 +1,147 @@
+/// PURPOSE  One session on the whole screen: what it needs, what was said, how ready Claude is,
+///          risky commands, what is left running, its helpers, what it reached, what happened,
+///          what it has used and which files it touched.
+/// WHY      Answers "what was this about, and what should I do now?" before switching to it.
+/// RULES    What helps someone decide comes first and long lists last. A part with nothing to
+///          say is left out.
+/// EFFECTS  none
+namespace lookout.screen
+
+/// From here on there is room for two panels side by side.
+priv const TWO_PANELS: u64 = 130
+
+/// `files_at` is the row where the file list starts, for the F key.
+priv struct Pane { panel: Panel, lines: Vec<Line>, width: u64, files_at: Option<u64> = Option.None }
+
+/// One panel, or two: deciding on the left, work on the right. `rows` is their height.
+/// `files` is the file list's rows made earlier for this width, or [] to make them now.
+priv fn session_panes(s: State, pid: u64, columns: u64, rows: u64, move files: Vec<Line>) -> Vec<Pane> {
+    let .Some(x) = find_session(s, pid) else { return [] }
+    let main = Panel { title: x.name.clone(), note: badge_spans(session_badge(x.state, s.beat)), foot: x.folder.clone(), focus: .Elsewhere }
+    if columns < TWO_PANELS {
+        let width = page_width(columns)
+        let lines = deciding_lines(s, x, rows, panel_inside(width))
+        append(mut lines, work_lines(s, x, rows, panel_inside(width)))
+        append(mut lines, account_lines(s, x, panel_inside(width)))
+        let files_at = append_files(s, x, mut lines, panel_inside(width), move files)
+        return [Pane { panel: main, lines, width, files_at }]
+    }
+    let width = std.num.min((columns - 4) / 2, WIDEST_PAGE)
+    let work = titled("Helpers and activity")
+    let right: Vec<Line> = [blank()]
+    append(mut right, work_lines(s, x, rows, panel_inside(width)))
+    let left = deciding_lines(s, x, rows, panel_inside(width))
+    append(mut left, account_lines(s, x, panel_inside(width)))
+    let files_at = append_files(s, x, mut left, panel_inside(width), move files)
+    [
+        Pane { panel: main, lines: left, width, files_at },
+        Pane { panel: work, lines: right, width },
+    ]
+}
+
+/// The list goes last in its panel. None when there is nothing to list.
+priv fn append_files(s: State, x: lookout.model.Session, mut lines: Vec<Line>, width: u64, move made: Vec<Line>) -> Option<u64> {
+    let files = if made.is_empty() { files_section(s, x, width) } else { made }
+    if files.is_empty() { return .None }
+    let at = lines.len()
+    append(mut lines, move files)
+    .Some(at)
+}
+
+/// F: to the file list, and from there back to the top.
+priv fn show_files(mut s: State, pid: u64) {
+    if s.columns < MIN_COLUMNS || s.rows < MIN_ROWS { return }
+    // The kept rows are those of the open page.
+    if !(s.page is .Session { pid: open } && open == pid) { return }
+    let height = body_rows(s, s.columns, s.rows)
+    prepare(mut s, s.columns, s.rows)
+    let count = s.built.panes.len()
+    for i in 0..count {
+        let .Some(at) = s.built.panes[i].files_at else { continue }
+        let limit = scroll_limit(s.built.panes[i].lines.len(), height)
+        let target = std.num.min(at, limit)
+        let now = std.num.min(scroll_of(s, i), limit)
+        set_scroll(mut s, i, if now == target { 0 } else { target })
+        if count > 1 { light(mut s, i) }
+    }
+}
+
+priv fn deciding_lines(s: State, x: lookout.model.Session, rows: u64, width: u64) -> Vec<Line> {
+    let now_ns = now_of(s)
+    // A short window gives up the top margin, so that the cache stays in sight below the tokens line.
+    let out: Vec<Line> = if rows >= TALL_PANE { [blank()] } else { [] }
+    append(mut out, state_lines(s, x, width))
+    let alert = danger_alert(s, x, width)
+    let alerted = !alert.is_empty()
+    append(mut out, alert)
+    append(mut out, spend_summary(x, width))
+    out.push(blank())
+    // In a short window the alert takes its row from the reminder of what was asked.
+    append(mut out, talk_lines(x, now_ns, rows, alerted, width))
+    append(mut out, memory_lines(x, now_ns, width))
+    out
+}
+
+/// What it has used and runs with: good to know, but nothing to act on.
+priv fn account_lines(s: State, x: lookout.model.Session, width: u64) -> Vec<Line> {
+    let out = spend_lines(x, width)
+    append(mut out, setup_lines(s, x, width))
+    out
+}
+
+priv fn work_lines(s: State, x: lookout.model.Session, rows: u64, width: u64) -> Vec<Line> {
+    let calls = calls_of(s, x)
+    let out = risky_section(s, x, calls, width)
+    append(mut out, error_runs(x, width))
+    append(mut out, programs_section(x, width))
+    append(mut out, helper_section(s, x, width))
+    append(mut out, reach_section(s, x, calls, width))
+    append(mut out, activity_section(x, width, rows))
+    append(mut out, story_section(s, x, width, x.facts.steps.len()))
+    if x.log_found { out.push(blank()) }
+    out
+}
+
+/// The panels side by side, centred, each scrolled to its own place. Of two, the lit one is
+/// chosen here and not in the rows, so that Tab never makes them again.
+priv fn paint_panes(mut v: tui.View<lookout.model.Msg>, s: State, panes: Vec<Pane>, width: u64, height: u64) {
+    let left = panels_start(panes, width)
+    let lit = lit_panel(s, panes)
+    v.row(tui.Box { width: .Fill, height: .Fixed(height.to_u16()), padding: tui.Insets { left: left.to_u8() }, gap: 2 }) { mut v =>
+        for i in 0..panes.len() {
+            let focus = if panes.len() < 2 { panes[i].panel.focus } else if i == lit { Focus.Here } else { Focus.Elsewhere }
+            let panel = Panel { title: panes[i].panel.title.clone(), note: panes[i].panel.note.clone(), foot: panes[i].panel.foot.clone(), focus }
+            let first = std.num.min(scroll_of(s, i), scroll_limit(panes[i].lines.len(), height))
+            paint_panel(mut v, panel, panes[i].lines, panes[i].width, height, first)
+        }
+    }
+}
+
+/// Scrolls just far enough to show the picked helper, and gives its panel the keys.
+priv fn show_picked(mut s: State, pid: u64) {
+    if s.columns < MIN_COLUMNS || s.rows < MIN_ROWS { return }
+    // The kept rows are those of the open page.
+    if !(s.page is .Session { pid: open } && open == pid) { return }
+    let height = body_rows(s, s.columns, s.rows)
+    let room = height - 2
+    prepare(mut s, s.columns, s.rows)
+    let count = s.built.panes.len()
+    for i in 0..count {
+        let .Some((start, end)) = selected_span(s.built.panes[i].lines) else { continue }
+        let now = std.num.min(scroll_of(s, i), scroll_limit(s.built.panes[i].lines.len(), height))
+        // Already in sight: it stays where it is.
+        let to = if start < now { start } else if end >= now + room { end + 1 - room } else { scroll_of(s, i) }
+        set_scroll(mut s, i, to)
+        if count > 1 { light(mut s, i) }
+    }
+}
+
+/// It must not jump to another session by itself: Enter would then go to the wrong one.
+priv fn closed_lines(s: State) -> Vec<Line> {
+    let sure = if s.shown is .Some(snap) { snap.problem.is_empty() && snap.unread.is_empty() } else { false }
+    [
+        line([strong(if sure { "This session has closed." } else { "I can't see this session any more." }, text_ink())]),
+        blank(),
+        one(if sure { "Press Esc to go back to the others." } else { "It may have closed. Press Esc to go back to the others." }, soft_ink()),
+    ]
+}

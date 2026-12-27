@@ -1,0 +1,39 @@
+/// PURPOSE  The two rows that stand for one helper.
+/// WHY      The session's page, the right-hand pane and the one-column list all show them.
+/// RULES    Only on the session's page can one be picked with the keys; a click works anywhere.
+/// EFFECTS  none
+namespace lookout.screen
+
+/// `rest` is how a helper looks when it is not selected: `.Card` inside a card, `.Plain` in a panel.
+priv fn mark_of_helper(s: State, pid: u64, id: str, rest: Mark) -> Mark {
+    if s.cursor is .Helper { pid: chosen, id: helper } && chosen == pid && helper == id { .Selected } else { rest }
+}
+
+/// First its job, then its state in words, what it is doing and when it last wrote something.
+/// `indent` sets it in from the edge, to show whose helper it is.
+priv fn helper_rows(s: State, h: lookout.model.Helper, owner: lookout.model.SessionState, mark: Mark, indent: str, width: u64) -> Vec<Line> {
+    let look = helper_badge(h.state, s.beat)
+    let job: Vec<Span> = [rail(mark), strong("$indent ${look.glyph} ", look.ink), strong(h.job, text_ink())]
+    let doing: Vec<Span> = [rail(mark), span("$indent   ", faint_ink())]
+    for part in helper_doing(s, h, owner) { doing.push(part.clone()) }
+    let tap = Tap.Helper { id: h.id.clone() }
+    [
+        tapped(clip(job, width), tap.clone(), mark),
+        tapped(spread(doing, [span("${ago(h.age_s)} ", faint_ink())], width), move tap, mark),
+    ]
+}
+
+/// "Working · Reading gallery.ts". A helper that is over needs only its last word.
+priv fn helper_doing(s: State, h: lookout.model.Helper, owner: lookout.model.SessionState) -> Vec<Span> {
+    let look = helper_badge(h.state, s.beat)
+    let now = helper_now(h, owner, is_technical(s))
+    let over = match h.state { .Finished => true, .Ended => true, .Working => false, .Quiet => false, .Stopped => false }
+    if over { return [span(now, look.ink)] }
+    [span(look.word, look.ink), span(" · $now", soft_ink())]
+}
+
+priv fn all_helper_rows(s: State, x: lookout.model.Session, rest: Mark, indent: str, width: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for h in x.helpers { append(mut out, helper_rows(s, h, x.state, mark_of_helper(s, x.pid, h.id, rest), indent, width)) }
+    out
+}

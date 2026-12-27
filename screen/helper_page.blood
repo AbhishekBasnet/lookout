@@ -1,0 +1,34 @@
+/// PURPOSE  One helper: its whole job, its state and what it has done.
+/// WHY      It is a page of its own.
+/// EFFECTS  none
+namespace lookout.screen
+
+priv fn helper_panel(s: State, pid: u64, id: str) -> Panel {
+    let out = text_page("Helper")
+    let .Some(x) = find_session(s, pid) else { return out }
+    let .Some(h) = find_helper(x, id) else { return out }
+    out.title = "${shorten_name(x.name, 40)} › Helper"
+    out.note = badge_spans(helper_badge(h.state, s.beat))
+    out
+}
+
+priv fn helper_lines(s: State, pid: u64, id: str, width: u64) -> Vec<Line> {
+    let out: Vec<Line> = [blank()]
+    let .Some(x) = find_session(s, pid) else { return out }
+    let .Some(h) = find_helper(x, id) else { return out }
+    for l in wrapped(h.job, text_ink(), 0, width) { out.push(line([strong(l.spans[1].text, text_ink())])) }
+    append(mut out, wrapped(helper_now(h, x.state, is_technical(s)), soft_ink(), 0, width))
+    out.push(blank())
+    out.push(fact("Last active", ago(h.age_s), width))
+    if h.state is .Quiet {
+        append(mut out, wrapped("Quiet for ${h.age_s / 60} min. This can be normal during long work.", soft_ink(), 0, width))
+    }
+    append(mut out, unreadable_note(h.facts.bad_lines, width))
+    out.push(blank())
+    out.push(section("What it has done", "newest first", width))
+    let story = moments_of(s, h.facts, unfinished_of_helper(s, h, x.state), h.facts.steps.len())
+    append(mut out, if story.is_empty() { [one("Nothing yet.", faint_ink())] } else { timeline(story, width) })
+    out.push(blank())
+    append(mut out, wrapped("To stop a helper, go to its session and ask Claude to stop it.", faint_ink(), 0, width))
+    out
+}

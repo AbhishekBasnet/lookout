@@ -1,0 +1,136 @@
+/// PURPOSE  What each key, wheel turn and window resize does.
+/// WHY      The whole keyboard is readable in one file.
+/// RULES    → goes deeper, Esc and ← go back, and Enter only ever goes to the session.
+/// EFFECTS  none
+namespace lookout.screen
+
+/// True means quit.
+pub fn on_key(mut s: State, ev: terminal.Event) -> bool {
+    take_size(mut s)
+    if ev is .Key { code, mods, kind, .. } {
+        if kind == terminal.KEY_RELEASE { return false }
+        // Ctrl and Alt chords are not ours; main.blood handles Ctrl-C.
+        if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) != 0 { return false }
+        return press(mut s, code, kind == terminal.KEY_REPEAT)
+    }
+    if ev is .Mouse { kind, col, .. } {
+        if kind == terminal.MOUSE_SCROLL_UP { wheel(mut s, false, col.to_u64()) }
+        if kind == terminal.MOUSE_SCROLL_DOWN { wheel(mut s, true, col.to_u64()) }
+    }
+    if ev is .Resize { cols, rows, .. } {
+        s.columns = cols.to_u64()
+        s.rows = rows.to_u64()
+    }
+    false
+}
+
+priv fn press(mut s: State, code: u32, repeated: bool) -> bool {
+    if code == 'q' || code == 'Q' { return true }
+    // A held Enter must not queue switches.
+    if code == terminal.KEY_ENTER {
+        if !repeated && s.jump is .Idle && s.columns >= MIN_COLUMNS && s.rows >= MIN_ROWS { ask_to_jump(mut s) }
+        return false
+    }
+    if code == terminal.KEY_TAB && !repeated { switch_side(mut s) }
+    if code == terminal.KEY_UP || code == 'k' { step(mut s, false) }
+    if code == terminal.KEY_DOWN || code == 'j' { step(mut s, true) }
+    if code == terminal.KEY_PAGE_UP { scroll_by(mut s, false, page_step(s)) }
+    if code == terminal.KEY_PAGE_DOWN || code == ' ' { scroll_by(mut s, true, page_step(s)) }
+    if code == terminal.KEY_RIGHT { go_in(mut s) }
+    if code == 'i' || code == 'I' {
+        if s.page is .Session { pid: _ } { leave(mut s) } else { go_in(mut s) }
+    }
+    if code == terminal.KEY_LEFT || code == terminal.KEY_ESCAPE { leave(mut s) }
+    if code == 'f' || code == 'F' {
+        if s.page is .Session { pid } {
+            s.notice = .Nothing
+            show_files(mut s, pid)
+        }
+    }
+    if code == 'n' || code == 'N' {
+        s.notice = .Nothing
+        select_needy(mut s)
+    }
+    if code == 'b' || code == 'B' { toggle_page(mut s, 1) }
+    if (code == 'w' || code == 'W') && !repeated { press_keep_warm(mut s) }
+    if code == '?' { toggle_page(mut s, 2) }
+    if code == 'd' || code == 'D' {
+        s.wording = match s.wording { .Plain => Wording.Technical, .Technical => Wording.Plain }
+    }
+    if code == 'h' || code == 'H' {
+        s.privacy = match s.privacy { .Open => Privacy.Hidden, .Hidden => Privacy.Open }
+        refresh_shown(mut s)
+    }
+    false
+}
+
+priv fn leave(mut s: State) {
+    s.notice = .Nothing
+    go_back(mut s)
+}
+
+/// Pressing the key of the page you are on leaves it.
+priv fn toggle_page(mut s: State, index: u64) {
+    let there = match s.page { .Browser => index == 1, .Help => index == 2, .Sessions => false, .Session { pid: _ } => false, .Helper { pid: _, id: _ } => false, .Closed => false }
+    s.notice = .Nothing
+    if there { go_back(mut s) } else { show_tab(mut s, index) }
+}
+
+/// Tab: the keys go to the other panel. Only a session's page ever has two.
+priv fn switch_side(mut s: State) {
+    if !(s.page is .Session { pid: _ }) || s.columns < MIN_COLUMNS || s.rows < MIN_ROWS { return }
+    prepare(mut s, s.columns, s.rows)
+    if s.built.panes.len() == 2 { s.side = match s.side { .Left => Side.Right, .Right => Side.Left } }
+}
+
+/// The arrows: choose in the list, pick a helper on a session's page, scroll everything else.
+priv fn step(mut s: State, down: bool) {
+    s.notice = .Nothing
+    if s.page is .Sessions { return move_cursor(mut s, down) }
+    // With the left of two panels lit, the helpers are not what the keys are for.
+    let on_left = s.columns >= TWO_PANELS && s.side is .Left
+    if s.page is .Session { pid } && !on_left && pick_next_helper(mut s, pid, down) { return }
+    scroll_by(mut s, down, 1)
+}
+
+/// The mouse wheel. In the list it chooses, because the list follows the selection. On a page
+/// it scrolls the panel under the pointer, which also gets the keys.
+priv fn wheel(mut s: State, down: bool, column: u64) {
+    if s.page is .Sessions { return move_cursor(mut s, down) }
+    if s.columns >= MIN_COLUMNS && s.rows >= MIN_ROWS { prepare(mut s, s.columns, s.rows) }
+    let i = panel_at(s.built.panes, column, s.columns)
+    if s.built.panes.len() > 1 { light(mut s, i) }
+    scroll_panel(mut s, i, down, 2)
+}
+
+/// One screenful, less a few rows so that the eye finds its place again.
+priv fn page_step(s: State) -> u64 { std.num.max(1, body_rows(s, std.num.max(s.columns, MIN_COLUMNS), std.num.max(s.rows, MIN_ROWS)) - 5) }
+
+/// Scrolls the panel the keys are for.
+priv fn scroll_by(mut s: State, down: bool, rows: u64) {
+    if s.columns >= MIN_COLUMNS && s.rows >= MIN_ROWS { prepare(mut s, s.columns, s.rows) }
+    let i = lit_panel(s, s.built.panes)
+    scroll_panel(mut s, i, down, rows)
+}
+
+priv fn scroll_panel(mut s: State, i: u64, down: bool, rows: u64) {
+    let limit = page_scroll_limit(mut s, i)
+    let now = std.num.min(scroll_of(s, i), limit)
+    set_scroll(mut s, i, if down { std.num.min(now + rows, limit) } else { now - std.num.min(now, rows) })
+}
+
+/// Read from the kept rows: making the page only to count them was half of each wheel turn.
+priv fn page_scroll_limit(mut s: State, i: u64) -> u64 {
+    if s.columns < MIN_COLUMNS || s.rows < MIN_ROWS { return 0 }
+    let height = body_rows(s, s.columns, s.rows)
+    prepare(mut s, s.columns, s.rows)
+    let limit = if i < s.built.panes.len() { scroll_limit(s.built.panes[i].lines.len(), height) } else { 0 }
+    match s.page {
+        .Sessions => 0,
+        .Closed => 0,
+        .Browser => if s.shown is .None { 0 } else { limit },
+        .Help => limit,
+        .Helper { pid: _, id: _ } => limit,
+        .Session { pid: _ } => limit,
+    }
+}

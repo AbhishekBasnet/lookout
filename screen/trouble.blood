@@ -1,0 +1,30 @@
+/// PURPOSE  Say what could not be read, calmly.
+/// WHY      A failure the person cannot see would look like "nothing is happening".
+/// RULES    File paths are personal: they appear only with details on.
+/// EFFECTS  none
+namespace lookout.screen
+
+priv fn unread_words(n: u64) -> str {
+    let files = if n == 1 { "1 of Claude's files" } else { "$n of Claude's files" }
+    "I couldn't read $files, so some details may be missing."
+}
+
+/// Empty when everything was read.
+priv fn unread_rows(s: State, width: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let .Some(snap) = s.shown else { return out }
+    if snap.unread.is_empty() { return out }
+    append(mut out, wrapped(unread_words(snap.unread.len()), faint_ink(), 0, width))
+    if is_technical(s) {
+        for path in snap.unread { append(mut out, wrapped(path, faint_ink(), 2, width)) }
+    }
+    out
+}
+
+/// Everything wrong with the latest look, for the top of a page.
+priv fn trouble_rows(s: State, width: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    if s.shown is .Some(snap) && !snap.problem.is_empty() { append(mut out, wrapped("▲ ${snap.problem}", trouble_ink(), 0, width)) }
+    append(mut out, unread_rows(s, width))
+    out
+}

@@ -1,0 +1,52 @@
+namespace lookout.reader
+
+/// A /proc/<pid>/stat line: program name, parent, and start time where Linux puts them.
+priv fn fake_process(pid: u64, name: str, parent: u64, start: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/proc/$pid")?
+    std.sys.write_text("/proc/$pid/stat", "$pid ($name) S $parent 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 $start 0 0\n")?
+}
+
+test "program names with brackets and spaces do not shift the fields" {
+    provide { std.sys.MemFs } {
+        fake_process(10, "a) S 1 (b c)", 5, "777")?
+        assert is_running(10, "777")
+        assert runs_inside(10, 5)
+    }
+}
+
+test "a dead process or a reused number is not running" {
+    provide { std.sys.MemFs } {
+        fake_process(10, "claude", 1, "777")?
+        assert !is_running(11, "777")
+        assert !is_running(10, "778")
+        assert is_running(10, "")
+        std.sys.write_text("/proc/10/stat", "10 (claude)")?
+        assert !is_running(10, "")
+        std.sys.write_text("/proc/10/stat", "")?
+        assert !is_running(10, "")
+    }
+}
+
+test "running inside follows parents and stops at the first process" {
+    provide { std.sys.MemFs } {
+        fake_process(30, "c", 20, "1")?
+        fake_process(20, "b", 10, "1")?
+        fake_process(10, "a", 1, "1")?
+        assert runs_inside(30, 30)
+        assert runs_inside(30, 10)
+        assert !runs_inside(30, 99)
+        fake_process(40, "loop", 40, "1")?
+        assert !runs_inside(40, 99)
+    }
+}
+
+test "the browser option is found on the command line" {
+    provide { std.sys.MemFs } {
+        fake_process(10, "claude", 1, "1")?
+        std.sys.write_text("/proc/10/cmdline", "claude\u{0}--chrome\u{0}")?
+        assert has_browser(10)
+        std.sys.write_text("/proc/10/cmdline", "claude\u{0}--no-chrome\u{0}")?
+        assert !has_browser(10)
+        assert !has_browser(11)
+    }
+}

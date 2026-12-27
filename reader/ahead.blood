@@ -1,0 +1,102 @@
+/// PURPOSE  Say what there is to read before the first look, and read it one session at a time.
+/// WHY      The first read of long logs takes a while, and the screen wants to show how far it
+///          is. A session's logs don't depend on each other, so here they are read side by side.
+/// RULES    Nothing is read by rules of its own: logs go through `facts_of` and `logs_of`, so
+///          the look that follows says what a look without this would. Nothing that could not
+///          be read is noted here; that look notes it.
+/// EFFECTS  std.sys.Fs (read only), std.sys.Clock, std.tasks.Tasks
+namespace lookout.reader
+
+// Logs read between two questions whether to go on.
+priv const BATCH: u64 = 16
+
+/// Every open session, in the order to read them. Empty also when the list can't be read;
+/// `look` words that. `bytes` leaves out helpers from before a /clear: only reading tells.
+pub fn begin(home: str, mut mem: Memory) -> Vec<lookout.model.LoadStep> needs { std.sys.Fs } {
+    let out: Vec<lookout.model.LoadStep> = []
+    for e in running(home) {
+        let bytes = 0u64
+        for job in jobs_of(home, e, mut mem) { bytes += size_of(job.path) }
+        out.push(lookout.model.LoadStep { pid: e.pid, name: shown_name(e), bytes, done: false })
+    }
+    out.sort_by { a, b => a.pid.cmp(b.pid) }
+    mem.unread.clear()
+    out
+}
+
+/// Reads one session's logs into `mem`. A session that has ended since `begin` is passed over.
+/// Stops between logs once `stop` says so, leaving the rest unread.
+pub fn read_ahead(home: str, pid: u64, mut mem: Memory, stop: () -> bool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    for e in running(home) {
+        if e.pid != pid { continue }
+        if !read_together(jobs_of(home, e, mut mem), mut mem, stop) { break }
+        // Reads what the above could not know of, and counts shared messages once.
+        let _ = logs_of(home, e, lookout.model.session_state(e.status), std.sys.Clock.wall().ns, mut mem)
+    }
+    mem.unread.clear()
+}
+
+priv fn running(home: str) -> Vec<Entry> needs { std.sys.Fs } {
+    let unread: Vec<str> = []
+    let out: Vec<Entry> = []
+    let listed = try { read_entries(home, mut unread)? } catch { std.sys.IoError { .. } => [] }
+    for e in listed {
+        if is_running(e.pid, e.proc_start) { out.push(e.clone()) }
+    }
+    out
+}
+
+/// One log to read, and whose it is.
+priv struct Job { path: str, who: str }
+
+priv struct Done { path: str, facts: lookout.model.LogFacts, seen: Counted }
+
+/// The session's main log and the logs of the helpers in its own folder.
+priv fn jobs_of(home: str, e: Entry, mut mem: Memory) -> Vec<Job> needs { std.sys.Fs } {
+    let project = project_of(home, e, mut mem)
+    if project.is_empty() { return [] }
+    let out: Vec<Job> = [Job { path: std.path.join(project, "${e.id}.jsonl"), who: MAIN_SESSION.clone() }]
+    let dir = std.path.join(std.path.join(project, e.id), "subagents")
+    for f in entries_in(dir, mut mem.unread) {
+        if f.name.starts_with("agent-") && f.name.ends_with(".jsonl") {
+            let id = std.text.replace(f.name, ".jsonl", "")
+            let card = read_card(std.path.join(dir, "$id.meta.json"), mut mem.unread)
+            out.push(Job { path: std.path.join(dir, f.name), who: job_of(card) })
+        }
+    }
+    out
+}
+
+priv fn size_of(path: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+}
+
+/// Each log not read before is read with a memory of its own, then handed over in the
+/// jobs' order, so the outcome doesn't depend on which finished first. False if stopped.
+priv fn read_together(jobs: Vec<Job>, mut mem: Memory, stop: () -> bool) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let new: Vec<Job> = []
+    for j in jobs {
+        if !mem.logs.contains(j.path) { new.push(j.clone()) }
+    }
+    let at = 0u64
+    while at < new.len() {
+        if stop() { return false }
+        let end = std.num.min(at + BATCH, new.len())
+        let done = std.tasks.par_map_dynamic(new[at..end], 1, { job => read_alone(job) })
+        for d in move done {
+            let Done { path, facts, seen } = d
+            mem.revs += 1
+            seen.rev = mem.revs
+            mem.logs.insert(path.clone(), facts)
+            mem.counted.insert(path, seen)
+        }
+        at = end
+    }
+    true
+}
+
+priv fn read_alone(job: Job) -> Done needs { std.sys.Fs } {
+    let own = Memory.new()
+    let facts = facts_of(job.path, job.who, mut own)
+    Done { path: job.path.clone(), facts, seen: own.counted.take_or(job.path, no_ids()) }
+}

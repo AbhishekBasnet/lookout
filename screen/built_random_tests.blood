@@ -1,0 +1,96 @@
+/// PURPOSE  Two screens given the same random keys, wheel turns, looks, clicks and window sizes,
+///          one keeping rows and one not, stay the same in what they show and where they are.
+/// WHY      Stale rows can also mislead scrolling and F, which a single screen would not show.
+/// EFFECTS  none
+namespace lookout.screen
+
+priv fn page_words(s: State) -> str {
+    let page = match s.page {
+        .Sessions => "list",
+        .Session { pid } => "session $pid",
+        .Helper { pid, id } => "helper $pid $id",
+        .Closed => "closed",
+        .Browser => "browser",
+        .Help => "help",
+    }
+    let cursor = match s.cursor { .Nothing => "none", .Session { pid } => "$pid", .Helper { pid, id } => "$pid $id" }
+    "$page, $cursor, row ${s.scroll}, side ${s.side_scroll}, lit ${s.side}"
+}
+
+/// A look that differs from the last in a few random ways.
+priv fn some_look(roll: u64) -> Vec<lookout.model.Session> {
+    let out = changed(roll % 6)
+    if (roll / 6) % 3 == 0 { out[0].facts.visits = [] }
+    if (roll / 18) % 3 == 0 { for i in 0..40i64 { out[0].facts.visits.push(a_visit("/srv/data/f$i.csv", .Looked, i)) } }
+    if (roll / 54) % 5 == 0 { out[0].helpers.retain { h => !(h.id == "h1") } }
+    if (roll / 270) % 7 == 0 { out.retain { x => !(x.pid == 1) } }
+    if out.len() > 1 && (roll / 11) % 4 == 0 { out[out.len() - 1].state = .NeedsYou }
+    out
+}
+
+priv fn random_event(mut s: State, kind: u64, roll: u64) {
+    let codes = [terminal.KEY_UP, terminal.KEY_DOWN, terminal.KEY_RIGHT, terminal.KEY_LEFT, terminal.KEY_ENTER, terminal.KEY_PAGE_UP, terminal.KEY_PAGE_DOWN, terminal.KEY_DOWN, 'n', 'b', 'd', 'h', '?', 'f', 'i', terminal.KEY_TAB]
+    match kind {
+        9 => wheel_at(mut s, terminal.MOUSE_SCROLL_UP, (roll % 250).to_u32()),
+        10 | 11 | 12 => wheel_at(mut s, terminal.MOUSE_SCROLL_DOWN, (roll % 250).to_u32()),
+        13 => look(mut s, some_look(roll)),
+        14 => update(mut s, .Jumped(if roll % 2 == 0 { "" } else { "It did not work." })),
+        15 => update(mut s, .PickSession(1 + roll % 3)),
+        16 => update(mut s, .PickHelper(if roll % 2 == 0 { "h1" } else if roll % 8 < 4 { "h2" } else { "x0" })),
+        _ => { let _ = key(mut s, codes[roll % 16]) },
+    }
+}
+
+test "random use shows the same with kept rows as without" (seed: u64) {
+    let kept = started(rich_sessions())
+    let plain = started(rich_sessions())
+    open_session(mut kept, 1)
+    open_session(mut plain, 1)
+    let roll = seed + 7
+    let cols = 100u16
+    let rows = 30u16
+    for turn in 0..90u64 {
+        roll = (roll * 1103515245 + 12345) % 2147483648
+        let pick = roll / 65536
+        roll = (roll * 1103515245 + 12345) % 2147483648
+        let more = roll / 65536
+        if pick % 11 == 0 {
+            cols = [60u16, 80, 100, 129, 130, 160, 250][more % 7]
+            rows = [24u16, 27, 28, 30, 45, 90][(more / 7) % 6]
+        } else {
+            random_event(mut kept, (pick / 11) % 17, more)
+            random_event(mut plain, (pick / 11) % 17, more)
+        }
+        prepare(mut kept, cols.to_u64(), rows.to_u64())
+        forget_built(mut plain)
+        let a = frame_of(kept, cols, rows)
+        let b = frame_of(plain, cols, rows)
+        let same = a == b && page_words(kept) == page_words(plain)
+        if !same { let _ = dbg("turn $turn at ${cols}x$rows: ${page_words(kept)} / ${page_words(plain)}") }
+        assert same
+    }
+}
+
+/// Events can arrive between two draws, so keys must also cope with rows made before them.
+priv fn burst(mut s: State, seed: u64, turns: u64, keep: bool) -> str {
+    let roll = seed + 99
+    let seen = ""
+    for turn in 0..turns {
+        roll = (roll * 1103515245 + 12345) % 2147483648
+        let pick = roll / 65536
+        roll = (roll * 1103515245 + 12345) % 2147483648
+        if keep { prepare(mut s, 100, 30) } else { forget_built(mut s) }
+        for i in 0..1 + pick % 4 { random_event(mut s, (pick / 4 + i * 5) % 17, roll / 65536 + i) }
+        if turn == 0 { open_session(mut s, 1) }
+        seen.push("${page_words(s)};")
+    }
+    seen
+}
+
+test "several events between two draws land in the same place" (seed: u64) {
+    let kept = started(rich_sessions())
+    let plain = started(rich_sessions())
+    let _ = screen_at(kept, 100, 30)
+    let _ = screen_at(plain, 100, 30)
+    assert burst(mut kept, seed, 120, true) == burst(mut plain, seed, 120, false)
+}

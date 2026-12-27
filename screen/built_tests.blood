@@ -1,0 +1,222 @@
+/// PURPOSE  The kept rows never show old data: after every change, a frame drawn with them is
+///          the same, to the colour and the click target, as one drawn without them.
+/// WHY      A page that scrolls fast but says yesterday's thing is worse than a slow one.
+/// EFFECTS  none
+namespace lookout.screen
+
+priv fn tap_words(m: lookout.model.Msg) -> str {
+    match m {
+        .Loading { steps: _ } => "loading",
+        .Looked { snap: _ } => "looked",
+        .Jumped { note } => "jumped $note",
+        .PickSession { pid } => "session $pid",
+        .PickHelper { id } => "helper $id",
+        .PickTab { index } => "tab $index",
+        .PressedJump => "jump",
+        .PressedKeepWarm => "keep warm",
+        .KeptWarm { note: _ } => "kept warm",
+        .PressedOpen => "open",
+        .Versions { report: _ } => "versions",
+        .PressedBack => "back",
+    }
+}
+
+/// Everything a person can tell apart about one frame: the letters, the bytes sent to the
+/// terminal (colours and bold) and what a click on each row would do.
+priv fn frame_of(s: State, cols: u16, rows: u16) -> str {
+    let app = tui.TestApp.new<lookout.model.Msg>(cols, rows)
+    app.draw { mut v => draw(s, mut v) }
+    let out = "${app.text()}\n${app.ansi_str()}\n"
+    for row in 0..rows {
+        for col in [3u16, cols / 4, cols / 2 + 6, cols - 4] {
+            if app.click(col, row) is .Some(ix) && app.rt.msg_at(ix) is .Some(m) { out.push("$row,$col ${tap_words(m)};") }
+        }
+    }
+    out
+}
+
+/// Draws as main.blood does, then again with nothing kept. Leaves the rows prepared, so that
+/// whatever changes next finds old rows to trip over. Returns the frame.
+priv fn check_frame(mut s: State, cols: u16, rows: u16, what: str) -> str needs { std.test.Asserts } {
+    prepare(mut s, cols.to_u64(), rows.to_u64())
+    let kept = frame_of(s, cols, rows)
+    forget_built(mut s)
+    let fresh = frame_of(s, cols, rows)
+    if !(kept == fresh) { std.test.fail_msg("kept rows are out of date: $what at ${cols}x$rows") }
+    prepare(mut s, cols.to_u64(), rows.to_u64())
+    fresh
+}
+
+/// Narrow, one panel, two panels, short and tall. The last shows whole pages.
+priv fn sizes() -> [(u16, u16); 5] { [(80, 24), (100, 30), (129, 27), (160, 50), (140, 200)] }
+
+priv fn rich_sessions() -> Vec<lookout.model.Session> {
+    let out = usual()
+    let wipe = a_deed("a", 720, "Shell commands", "Running a command: Clean the build", [.Project, .YourFiles], true, .Dangerous, "deletes files for good")
+    out[0].facts.deeds = [wipe.clone()]
+    out[0].facts.risky = [wipe]
+    out[0].facts.visits = [a_visit("/home/ann/work/Garden/notes.md", .Looked, 200), a_visit("/etc/hosts", .Looked, 100)]
+    out[0].facts.talk = lookout.model.Talk { asked: "Make the photo page load faster.", asked_ns: NOW_NS - 3000, reply: "It now loads small pictures first.", question: "Shall I do the albums?", reply_ns: NOW_NS - 2000 }
+    for i in 0..30i64 { out[0].facts.visits.push(a_visit("/home/ann/work/Garden/src/file${100 + i}.ts", .Changed, i + 300)) }
+    for i in 0..6u64 { out[0].helpers.push(a_helper("x$i", "Extra job $i", .Finished, "Reading part $i", true)) }
+    out[0].helpers[0].facts.tab_uses = [lookout.model.TabUse { call_id: "t", who: "Find slow pages", tab: 7, start_ns: NOW_NS - 5000000000, end_ns: 0 }]
+    out
+}
+
+priv fn look(mut s: State, move sessions: Vec<lookout.model.Session>) { update(mut s, .Looked(a_snapshot(move sessions))) }
+
+/// The state on one page, drawn and prepared at this size.
+priv fn at_page(page: u64, cols: u16, rows: u16) -> State needs { std.test.Asserts } {
+    let s = started(rich_sessions())
+    if page == 1 { open_session(mut s, 1) }
+    if page == 2 { open_session(mut s, 1)
+        open_helper(mut s, 1, "h1") }
+    if page == 3 { key(mut s, 'b') }
+    if page == 4 { key(mut s, '?') }
+    let _ = check_frame(mut s, cols, rows, "page $page")
+    s
+}
+
+/// Changes that must be seen on a page, when it is tall enough to show all of it.
+priv fn changed(which: u64) -> Vec<lookout.model.Session> {
+    let out = rich_sessions()
+    if which == 0 { out[0].state = .NeedsYou
+        out[0].waiting_for = "permission prompt" }
+    if which == 1 { out[0].helpers.push(a_helper("new", "A brand new job", .Working, "Reading new.txt", false)) }
+    if which == 2 { out[0].facts.visits.push(a_visit("/home/ann/work/Garden/brand-new.md", .Deleted, 1)) }
+    if which == 3 {
+        let bad = a_deed("z", 5, "Shell commands", "Running a command: Format the disk", [.Hardware], true, .Dangerous, "wipes a disk")
+        out[0].facts.deeds.push(bad.clone())
+        out[0].facts.risky.push(bad)
+    }
+    if which == 4 { out[0].helpers[0].facts.steps = [a_step("Writing report.md", 3, false)] }
+    out
+}
+
+test "a new look is shown at once on the session's page" {
+    for (cols, rows) in sizes() {
+        for which in 0..5u64 {
+            let s = at_page(1, cols, rows)
+            let before = check_frame(mut s, cols, rows, "before")
+            look(mut s, changed(which))
+            let after = check_frame(mut s, cols, rows, "look $which")
+            // The working glyph moves with every look, so look for the news itself.
+            if rows >= 200 {
+                let news = ["Needs you", "A brand new job", "brand-new.md", "wipes a disk", "Writing report.md"][which]
+                assert !shows(before, "brand new") && shows(after, news)
+            }
+        }
+    }
+}
+
+test "a new look is shown at once on a helper's page, the browser page and the list" {
+    for (cols, rows) in sizes() {
+        for page in [0u64, 2, 3, 4] {
+            let s = at_page(page, cols, rows)
+            look(mut s, changed(4))
+            let _ = check_frame(mut s, cols, rows, "page $page new step")
+            look(mut s, changed(1))
+            let _ = check_frame(mut s, cols, rows, "page $page new helper")
+        }
+    }
+}
+
+test "time moving on is shown, though nothing else changed" {
+    for (cols, rows) in sizes() {
+        for page in 0..5u64 {
+            let s = at_page(page, cols, rows)
+            let snap = a_snapshot(rich_sessions())
+            snap.taken_ns = NOW_NS + 3000 * 1000000000
+            update(mut s, .Looked(snap))
+            let _ = check_frame(mut s, cols, rows, "page $page later")
+        }
+    }
+}
+
+test "H and D change what is kept, both ways" {
+    for (cols, rows) in sizes() {
+        for page in 0..5u64 {
+            let s = at_page(page, cols, rows)
+            let twice: [u32; 4] = ['h', 'd', 'h', 'd']
+            for code in twice {
+                key(mut s, code)
+                let _ = check_frame(mut s, cols, rows, "page $page key $code")
+            }
+        }
+    }
+    let s = at_page(1, 140, 200)
+    key(mut s, 'h')
+    assert !shows(check_frame(mut s, 140, 200, "hidden"), "Find slow pages")
+    key(mut s, 'd')
+    key(mut s, 'h')
+    assert shows(check_frame(mut s, 140, 200, "technical"), "[full]")
+}
+
+test "going between pages never shows the page left behind" {
+    for (cols, rows) in sizes() {
+        let s = at_page(1, cols, rows)
+        // Help and back, browser and back, a helper and back, then out to the list and in again.
+        let route: [u32; 19] = ['?', '?', 'b', terminal.KEY_ESCAPE, '?', 'b', terminal.KEY_ESCAPE, terminal.KEY_DOWN, terminal.KEY_RIGHT, terminal.KEY_ESCAPE, terminal.KEY_DOWN, terminal.KEY_RIGHT, terminal.KEY_ESCAPE, terminal.KEY_ESCAPE, terminal.KEY_DOWN, terminal.KEY_RIGHT, 'i', 'n', terminal.KEY_ESCAPE]
+        for code in route {
+            key(mut s, code)
+            let _ = check_frame(mut s, cols, rows, "after key $code")
+        }
+    }
+}
+
+test "one helper's page is not another's, nor one session's page another's" {
+    for (cols, rows) in sizes() {
+        let s = at_page(2, cols, rows)
+        update(mut s, .PickHelper("h2"))
+        let other = check_frame(mut s, cols, rows, "second helper")
+        assert shows(other, "Compare libraries")
+        update(mut s, .PickSession(2))
+        assert shows(check_frame(mut s, cols, rows, "other session"), "Shop")
+        update(mut s, .PickSession(3))
+        assert shows(check_frame(mut s, cols, rows, "third session"), "Blog")
+    }
+}
+
+test "picking helpers, F, the wheel and whole screenfuls keep the frame right" {
+    for (cols, rows) in sizes() {
+        let s = at_page(1, cols, rows)
+        for turn in 0..12u64 {
+            key(mut s, terminal.KEY_DOWN)
+            let _ = check_frame(mut s, cols, rows, "down $turn")
+        }
+        for turn in 0..12u64 {
+            key(mut s, terminal.KEY_UP)
+            let _ = check_frame(mut s, cols, rows, "up $turn")
+        }
+        let thrice: [u32; 3] = ['f', 'f', 'f']
+        for code in thrice {
+            key(mut s, code)
+            let _ = check_frame(mut s, cols, rows, "F")
+        }
+        for kind in [terminal.MOUSE_SCROLL_DOWN, terminal.MOUSE_SCROLL_DOWN, terminal.MOUSE_SCROLL_UP] {
+            wheel_turn(mut s, kind)
+            let _ = check_frame(mut s, cols, rows, "wheel")
+        }
+        // The pointer over the right panel, where there are two.
+        for kind in [terminal.MOUSE_SCROLL_DOWN, terminal.MOUSE_SCROLL_DOWN, terminal.MOUSE_SCROLL_UP] {
+            wheel_at(mut s, kind, 100)
+            let _ = check_frame(mut s, cols, rows, "wheel on the right")
+        }
+        for side in 0..2u64 {
+            for code in [terminal.KEY_PAGE_DOWN, terminal.KEY_PAGE_UP] {
+                for turn in 0..40u64 {
+                    let was = (s.scroll, s.side_scroll)
+                    key(mut s, code)
+                    let _ = check_frame(mut s, cols, rows, "side $side screenful $turn")
+                    if s.scroll == was.0 && s.side_scroll == was.1 { break }
+                }
+            }
+            key(mut s, terminal.KEY_TAB)
+            let _ = check_frame(mut s, cols, rows, "Tab")
+        }
+    }
+}
+
+priv fn wheel_turn(mut s: State, kind: u8) {
+    let _ = on_key(mut s, terminal.Event.Mouse { kind, button: 0, col: 1, row: 1, mods: 0 })
+}

@@ -1,0 +1,66 @@
+/// PURPOSE  Walk a command line and note the files each of its commands names.
+/// WHY      `cd`, variables, redirections and commands inside commands all change which file is meant.
+/// RULES    Heredoc bodies are data, unless a shell is given them to run.
+/// EFFECTS  none
+namespace lookout.model
+
+priv fn walk_line(mut sh: Shell, line: str, mut seen: Seen, depth: u64) {
+    if depth > MAX_DEPTH { return }
+    let cmds = split_shell(line)
+    walk_cmds(mut sh, cmds, mut seen, depth)
+}
+
+priv fn walk_cmds(mut sh: Shell, cmds: [Cmd], mut seen: Seen, depth: u64) {
+    let saved: Vec<Shell> = []
+    for i in 0..cmds.len() {
+        enter(sh, mut saved, cmds[i].enters)
+        walk_cmd(mut sh, cmds[i], mut seen, depth)
+        leave(mut sh, mut saved, cmds[i].leaves)
+    }
+}
+
+priv fn walk_cmd(mut sh: Shell, c: Cmd, mut seen: Seen, depth: u64) {
+    for sub in c.subs {
+        let inner = sh.inner()
+        walk_line(mut inner, sub, mut seen, depth + 1)
+    }
+    let run = unwrap_cmd(c.words)
+    for set in run.sets { assign(mut sh, set, c) }
+    for w in c.ins { name_place(sh, mut seen, w, .Looked, false) }
+    for out in c.outs { name_place(sh, mut seen, out.target, .Changed, false) }
+    let name: view str = run.name
+    if name.is_empty() { return }
+    if name == "cd" || name == "pushd" {
+        // Going somewhere is not looking at it.
+        change_folder(mut sh, run.args)
+        return
+    }
+    if name == "export" || name == "declare" || name == "readonly" {
+        let none = Cmd {}
+        for a in run.args { if is_assignment(a.text) { assign(mut sh, a, none) } }
+        return
+    }
+    if name == "eval" {
+        let text = ""
+        for a in run.args {
+            text.push(a.text)
+            text.push(" ")
+        }
+        walk_line(mut sh, text, mut seen, depth + 1)
+        return
+    }
+    if name_in(name, SHELLS) {
+        let inner = sh.inner()
+        let code = code_after(run.args, 'c')
+        if code is .Some(w) { walk_line(mut inner, w.text, mut seen, depth + 1); return }
+        if first(run.args).is_empty() && !c.body.is_empty() { walk_line(mut inner, c.body, mut seen, depth + 1); return }
+    }
+    // A program named by its own path, outside the system's folders.
+    if run.path.contains("/") && !system_program(run.path) { name_place(sh, mut seen, Word { text: run.path.clone() }, .Looked, false) }
+    note_args(sh, run, mut seen)
+}
+
+priv fn system_program(path: str) -> bool {
+    for p in ["/bin/", "/sbin/", "/usr/", "/opt/homebrew/"] { if path.starts_with(p) { return true } }
+    false
+}

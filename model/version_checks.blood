@@ -1,0 +1,160 @@
+/// PURPOSE  Test, on the sessions running one version, that what Lookout relies on still shows.
+/// WHY      A changed log format gives no error: things just stop appearing. Each check knows
+///          what must have appeared once a session has done enough.
+/// RULES    Works if any session shows it. Broken only if none does and at least one has done
+///          so much that it had to show. Never having used a feature is NotSeen. The thresholds
+///          lean towards NotSeen: a false alarm is as bad as a missed one.
+/// EFFECTS  none
+namespace lookout.model
+
+// One bad line in this many is normal enough; a share above that needs this many lines to mean it.
+priv const BAD_SHARE: u64 = 20
+priv const ENOUGH_LINES: u64 = 20
+// Replies report tokens, so this many tool calls without any means they aren't read.
+priv const TOKEN_STEPS: u64 = 5
+// Many calls can run side by side, but hardly this many with none ever answered.
+priv const UNANSWERED_STEPS: u64 = 10
+// One odd call proves nothing: a failed read, or a call with an empty field.
+priv const SEVERAL: u64 = 3
+// Real helper logs begin with up to 9 lines we don't read, before the first one we do.
+priv const HELPER_LINES: u64 = 20
+
+/// What the calls of all logs looked at say about the fields inside a call.
+@derive(Copy)
+priv struct Calls {
+    commands: u64 = 0,
+    no_command: u64 = 0,
+    named: u64 = 0,
+    nameless: u64 = 0,
+}
+
+/// One entry for each thing Lookout relies on, always in the same order, judged only from
+/// sessions that run `version`.
+pub fn check_sessions(sessions: Vec<Session>, version: str) -> Vec<Check> {
+    let logs = Proof.NotSeen
+    let state = Proof.NotSeen
+    let tokens = Proof.NotSeen
+    let doing = Proof.NotSeen
+    let risky = Proof.NotSeen
+    let files = Proof.NotSeen
+    let helpers = Proof.NotSeen
+    let cache = Proof.NotSeen
+    let calls = Calls {}
+    for s in sessions {
+        if s.facts.setup.version != version { continue }
+        logs = either(logs, log_proof(s.facts))
+        state = either(state, if s.state is .Unknown { Proof.Broken } else { Proof.Works })
+        tokens = either(tokens, token_proof(s.facts))
+        cache = either(cache, cache_proof(s.facts))
+        doing = either(doing, doing_proof(s.facts))
+        risky = either(risky, risk_proof(s.facts))
+        files = either(files, file_proof(s.facts))
+        count_calls(s.facts, mut calls)
+        for h in s.helpers {
+            helpers = either(helpers, helper_proof(h.facts))
+            doing = either(doing, doing_proof(h.facts))
+            risky = either(risky, risk_proof(h.facts))
+            files = either(files, file_proof(h.facts))
+            count_calls(h.facts, mut calls)
+        }
+    }
+    // A renamed field leaves other calls working, which would hide it: so these overrule.
+    if calls.commands == 0 && calls.no_command >= SEVERAL { risky = .Broken }
+    if calls.named == 0 && calls.nameless >= SEVERAL { files = .Broken }
+    [
+        Check { what: "Reading the logs", proof: logs },
+        Check { what: "Who is working and who is waiting", proof: state },
+        Check { what: "Tokens and cost", proof: tokens },
+        Check { what: "What Claude is doing", proof: doing },
+        Check { what: "Risky commands and what it reaches", proof: risky },
+        Check { what: "Files and folders", proof: files },
+        Check { what: "Helpers", proof: helpers },
+        Check { what: "Cache time", proof: cache },
+    ]
+}
+
+priv fn either(a: Proof, b: Proof) -> Proof {
+    match (a, b) {
+        (.Works, _) | (_, .Works) => .Works,
+        (.Broken, _) | (_, .Broken) => .Broken,
+        (.NotSeen, .NotSeen) => .NotSeen,
+    }
+}
+
+priv fn log_proof(f: LogFacts) -> Proof {
+    let many_bad = f.bad_lines.saturating_mul(BAD_SHARE) > f.lines
+    match f.read {
+        .Unreadable => .Broken,
+        .Complete => {
+            if f.lines > 0 && !many_bad { .Works } else if f.lines >= ENOUGH_LINES { .Broken } else { .NotSeen }
+        }
+    }
+}
+
+priv fn token_proof(f: LogFacts) -> Proof {
+    if f.spend.input > 0 { .Works } else if f.steps.len() >= TOKEN_STEPS { .Broken } else { .NotSeen }
+}
+
+/// A reply with tokens also says what was saved, so tokens without it mean it isn't read.
+priv fn cache_proof(f: LogFacts) -> Proof {
+    match f.saved {
+        .Since { .. } | .Shortened => .Works,
+        .Nothing => if f.spend.input > 0 && f.lines >= ENOUGH_LINES { .Broken } else { .NotSeen },
+    }
+}
+
+priv fn doing_proof(f: LogFacts) -> Proof {
+    // A result without any call read means calls are written in a way we don't know.
+    if f.steps.is_empty() { return if f.ending is .ToolResult { .Broken } else { .NotSeen } }
+    for s in f.steps { if s.done { return .Works } }
+    if f.steps.len() >= UNANSWERED_STEPS { .Broken } else { .Works }
+}
+
+priv fn risk_proof(f: LogFacts) -> Proof {
+    if !f.deeds.is_empty() || !f.risky.is_empty() { return .Works }
+    if file_calls(f) >= SEVERAL { .Broken } else { .NotSeen }
+}
+
+/// Only calls to the file tools must name a file; a command may well name none.
+priv fn file_proof(f: LogFacts) -> Proof {
+    if !f.visits.is_empty() { return .Works }
+    if file_calls(f) >= SEVERAL { .Broken } else { .NotSeen }
+}
+
+/// Reads and changes of files that went through, told from the words kept for a call.
+priv fn file_calls(f: LogFacts) -> u64 {
+    let n = 0u64
+    for s in f.steps {
+        if s.done && s.refusal is .NotRefused && is_file_call(s.say.plain) && !has_failed(f, s.call_id) { n += 1 }
+    }
+    n
+}
+
+priv fn is_file_call(said: str) -> bool {
+    // These begin the same way but open no file.
+    if said == "Reading a web page" || said == "Reading instructions for this kind of job" || said == "Changing its schedule" { return false }
+    said.starts_with("Reading ") || said.starts_with("Changing ")
+}
+
+priv fn has_failed(f: LogFacts, id: str) -> bool {
+    for d in f.deeds { if d.call_id == id { return d.failed } }
+    false
+}
+
+/// phrase.blood words a call without its command or file name in its own way.
+priv fn count_calls(f: LogFacts, mut calls: Calls) {
+    for s in f.steps {
+        if s.say.plain.starts_with("Running a command") {
+            if s.say.full == s.say.plain { calls.no_command += 1 } else { calls.commands += 1 }
+        } else if s.say.plain == "Reading a file" || s.say.plain == "Changing a file" {
+            calls.nameless += 1
+        } else if is_file_call(s.say.plain) {
+            calls.named += 1
+        }
+    }
+}
+
+priv fn helper_proof(f: LogFacts) -> Proof {
+    let understood = f.last_ns > 0 || !(f.ending is .None)
+    if f.lines > 0 && understood { .Works } else if f.lines >= HELPER_LINES { .Broken } else { .NotSeen }
+}

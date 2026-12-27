@@ -1,0 +1,115 @@
+/// PURPOSE  Turn a command line into the few words safe to show.
+/// WHY      Arguments can hold passwords. Only the program and its script's file name are
+///          kept, and whenever it is unclear which word is the script, none is.
+/// EFFECTS  none
+namespace lookout.reader
+
+priv const LONGEST_WORD: u64 = 48
+
+/// Letters, digits and `. _ - @ +` only: no spaces, `=`, `:`, `?` or control characters.
+priv fn is_plain(word: str) -> bool {
+    if word.is_empty() || word.len() > LONGEST_WORD { return false }
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        let letter = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8)
+        let digit = c >= 48u8 && c <= 57u8
+        if !letter && !digit && c != 46u8 && c != 95u8 && c != 45u8 && c != 64u8 && c != 43u8 { return false }
+    }
+    true
+}
+
+priv fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+}
+
+/// The program's own name from the first word, which may be a path or a rewritten title.
+priv fn program_word(first: str) -> str {
+    let words = first.split(" ")
+    if words.is_empty() { return "" }
+    let name = std.text.replace(base_name(words[0]), ":", "")
+    // A login shell is "-zsh".
+    if name.starts_with("-") { std.text.replace(name, "-", "") } else { name }
+}
+
+priv fn is_shell(name: str) -> bool {
+    name == "sh" || name == "bash" || name == "zsh" || name == "dash" || name == "fish"
+}
+
+/// The shell Claude, or a tool like npm, puts around a command.
+priv fn is_wrapper(args: Vec<str>) -> bool {
+    if args.is_empty() { return false }
+    // Seen on background commands: a shell that renamed itself "_".
+    if args.len() == 1 && args[0] == "_" { return true }
+    if !is_shell(program_word(args[0])) { return false }
+    for i in 1..args.len() {
+        if args[i].contains("/shell-snapshots/") { return true }
+        if args[i] == "-c" || args[i] == "-lc" { return true }
+        if !args[i].starts_with("-") { return false }
+    }
+    false
+}
+
+priv fn is_claude(args: Vec<str>) -> bool {
+    if args.is_empty() { return false }
+    if program_word(args[0]) == "claude" || args[0].contains("/claude/versions/") { return true }
+    args.len() > 1 && args[1].contains("@anthropic-ai/claude-code")
+}
+
+priv fn takes_script(program: str) -> bool {
+    is_shell(program) || program.starts_with("python") || program == "node" || program == "nodejs" || program == "ruby" || program == "perl" || program == "php" || program == "lua" || program == "deno" || program == "bun" || program == "tsx" || program == "ts-node"
+}
+
+/// Options known to take no separate value, so the script can still follow them.
+priv fn is_bare_option(program: str, word: str) -> bool {
+    if word.starts_with("--") { return word.contains("=") || word == "--watch" || word == "--inspect" || word == "--no-warnings" || word == "--enable-source-maps" }
+    if program.starts_with("python") { return word == "-u" || word == "-B" || word == "-I" || word == "-E" || word == "-O" || word == "-OO" || word == "-s" || word == "-q" }
+    is_shell(program) && (word == "-e" || word == "-x" || word == "-u" || word == "-eu" || word == "-ex" || word == "-l")
+}
+
+/// "npm run dev": what a package tool was asked to do, never anything after it.
+priv fn task_of(program: str, words: Vec<str>) -> str {
+    if words.len() < 2 { return program.clone() }
+    let verb = words[1].clone()
+    if verb == "start" || verb == "test" || verb == "install" || verb == "ci" { return "$program $verb" }
+    if verb == "run" && words.len() > 2 && is_plain(words[2]) { return "$program run ${words[2]}" }
+    program.clone()
+}
+
+/// The script among `args`, or nothing when that is not certain.
+priv fn script_of(program: str, args: Vec<str>) -> str {
+    let i: u64 = 1
+    while i < args.len() {
+        let word = args[i].clone()
+        if program.starts_with("python") && word == "-m" {
+            return if i + 1 < args.len() && is_plain(args[i + 1]) { "-m ${args[i + 1]}" } else { "" }
+        }
+        if (program == "deno" || program == "bun") && word == "run" && i == 1 {
+            i += 1
+            continue
+        }
+        if is_bare_option(program, word) {
+            i += 1
+            continue
+        }
+        if word.starts_with("-") || word.contains("://") { return "" }
+        let name = base_name(word)
+        return if is_plain(name) { name } else { "" }
+    }
+    ""
+}
+
+/// "python3 server.py". `comm` is Linux's short name, used when the command line gives none.
+priv fn program_name(args: Vec<str>, comm: str) -> str {
+    let program = if args.is_empty() { "" } else { program_word(args[0]) }
+    if !is_plain(program) {
+        return if is_plain(comm) { comm.clone() } else { "a program" }
+    }
+    if program == "npm" || program == "pnpm" || program == "yarn" {
+        // These rewrite their own title into one string.
+        return task_of(program, if args[0].contains(" ") { args[0].split(" ") } else { args.clone() })
+    }
+    if args[0].contains(" ") || !takes_script(program) { return program }
+    let script = script_of(program, args)
+    if script.is_empty() { program } else { "$program $script" }
+}

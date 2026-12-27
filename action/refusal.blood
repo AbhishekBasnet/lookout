@@ -1,0 +1,74 @@
+/// PURPOSE  Every reason a jump or a keep-warm message can fail, and the sentence the person reads for each.
+/// WHY      One list and one place for the words: adding a reason makes the compiler ask
+///          for its sentence.
+/// RULES    One plain sentence each.
+/// EFFECTS  none
+namespace lookout.action
+
+@derive(Copy, Eq, Show)
+priv enum Refusal {
+    ListUnreadable,
+    SessionEnded,
+    LookoutOutsideTmux,
+    SessionOutsideTmux,
+    TmuxSilent,
+    PaneMissing,
+    OtherTmux,
+    AlreadyHere,
+    NoScreenFound,
+    SeveralScreens,
+    SwitchRefused,
+    NotResting,
+    BoxHasText,
+    BoxNotSeen,
+    PanesLinked,
+    TypingRefused,
+    MaybeTyped,
+    LeftInBox,
+}
+
+priv fn sentence(reason: Refusal) -> str {
+    match reason {
+        .ListUnreadable => "I couldn't read Claude's session list, so I stayed here.",
+        .SessionEnded => "That session has ended, so there is nowhere to go.",
+        .LookoutOutsideTmux => "I can only take you there when Lookout itself is running inside tmux.",
+        .SessionOutsideTmux => "That session isn't running inside tmux, so please switch to its window yourself.",
+        .TmuxSilent => "tmux didn't answer, so I stayed here.",
+        .PaneMissing => "I couldn't find that session's window in this tmux.",
+        .OtherTmux => "That session is in a separate tmux that I can't reach from here.",
+        .AlreadyHere => "You're already there: that session is in this same pane.",
+        .NoScreenFound => "I couldn't tell which screen you are using, so I stayed here.",
+        .SeveralScreens => "Lookout is open on more than one screen, so wait a few seconds and press Enter on just one of them.",
+        .SwitchRefused => "tmux wouldn't switch, so I stayed here.",
+        .NotResting => "Claude isn't resting in that session any more, so I sent nothing.",
+        .BoxHasText => "There is something typed in that session already, so I sent nothing and left it as it is.",
+        .BoxNotSeen => "I couldn't see an empty message box in that session, so I sent nothing.",
+        .PanesLinked => "That window types into several others at once, so I sent nothing.",
+        .TypingRefused => "Something changed in that session just then, so I sent nothing.",
+        .MaybeTyped => "I can't tell whether the message was sent. Please look at that session.",
+        .LeftInBox => "My message is in that session's box but wasn't sent. Please look there: send it or delete it.",
+    }
+}
+
+/// The same reasons for keep warm: some of the sentences above speak of going somewhere.
+priv fn warm_sentence(reason: Refusal) -> str {
+    match reason {
+        .ListUnreadable => "I couldn't read Claude's session list, so I sent nothing.",
+        .SessionEnded => "That session has ended, so I sent nothing.",
+        .SessionOutsideTmux => "That session isn't running inside tmux, so I can't type there.",
+        .TmuxSilent => "tmux didn't answer, so I sent nothing.",
+        .PaneMissing | .OtherTmux => "I couldn't find that session's window in this tmux, so I sent nothing.",
+        .LookoutOutsideTmux => sentence(reason),
+        .AlreadyHere => sentence(reason),
+        .NoScreenFound => sentence(reason),
+        .SeveralScreens => sentence(reason),
+        .SwitchRefused => sentence(reason),
+        .NotResting => sentence(reason),
+        .BoxHasText => sentence(reason),
+        .BoxNotSeen => sentence(reason),
+        .PanesLinked => sentence(reason),
+        .TypingRefused => sentence(reason),
+        .MaybeTyped => sentence(reason),
+        .LeftInBox => sentence(reason),
+    }
+}

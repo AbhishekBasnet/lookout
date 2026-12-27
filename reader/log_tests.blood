@@ -1,0 +1,277 @@
+namespace lookout.reader
+
+priv const LOG: str = "/log.jsonl"
+priv const BROWSER: str = "mcp__claude-in-chrome__"
+
+priv fn said(id: str, tokens: u64, block: str) -> str {
+    "{\"type\":\"assistant\",\"timestamp\":\"2026-01-01T00:00:05Z\",\"message\":{\"id\":\"$id\",\"usage\":{\"output_tokens\":$tokens},\"content\":[$block]}}\n"
+}
+
+priv fn call(id: str, tool: str, input: str) -> str {
+    "{\"type\":\"tool_use\",\"id\":\"$id\",\"name\":\"$tool\",\"input\":$input}"
+}
+
+priv fn user(content: str) -> str {
+    "{\"type\":\"user\",\"timestamp\":\"2026-01-01T00:00:09Z\",\"message\":{\"content\":$content}}\n"
+}
+
+priv fn answer(id: str) -> str { user("[{\"type\":\"tool_result\",\"tool_use_id\":\"$id\",\"content\":\"ok\"}]") }
+
+priv fn small_log() -> str {
+    let text = "{\"type\":\"text\",\"text\":\"café ✓\"}"
+    let out = user("\"hello\"")
+    out.push(said("m1", 10, text))
+    out.push(said("m1", 10, call("t1", "Read", "{\"file_path\":\"/a/é.txt\"}")))
+    out.push(answer("t1"))
+    out.push("\nnot json\n")
+    out.push(said("m2", 7, call("t2", "${BROWSER}navigate", "{\"tabId\":4,\"url\":\"u\"}")))
+    out
+}
+
+/// Everything a reader learned, as one comparable line.
+priv fn summary(f: lookout.model.LogFacts) -> str {
+    let out = "tokens=${f.spend.written} lines=${f.lines} bad=${f.bad_lines} ending=${ending_name(f.ending)} last=${f.last_ns} browser=${f.browser_ns} loose=${f.loose_ns} clear=${f.before_clear}"
+    for s in f.steps { out.push(" [${s.call_id} ${s.say.full} ${s.done}]") }
+    for u in f.tab_uses { out.push(" {${u.call_id} ${u.who} ${u.tab} ${u.start_ns} ${u.end_ns}}") }
+    out
+}
+
+priv fn ending_name(e: lookout.model.Ending) -> str {
+    match e {
+        .None => "none",
+        .ToolCall => "call",
+        .ToolResult => "result",
+        .Text => "text",
+        .Interrupted => "interrupted",
+    }
+}
+
+priv fn facts_after(text: str) -> lookout.model.LogFacts {
+    let f = lookout.model.LogFacts {}
+    let seen = no_ids()
+    let _ = read_lines(std.bytes.of_str(text), "a", mut f, mut seen)
+    f
+}
+
+priv fn put(bytes: [u8], upto: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let part: Vec<u8> = []
+    for i in 0..upto { part.push(bytes[i]) }
+    std.sys.Fs.write(LOG, part)?
+}
+
+/// The log as it grows: seen at each of `stops` (ascending), then whole.
+priv fn read_in_pieces(whole: str, stops: Vec<u64>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(whole)
+    let f = lookout.model.LogFacts {}
+    let seen = no_ids()
+    for stop in stops {
+        put(bytes, stop)?
+        catch_up(LOG, "a", mut f, mut seen)?
+    }
+    put(bytes, bytes.len())?
+    catch_up(LOG, "a", mut f, mut seen)?
+    summary(f)
+}
+
+test "reading a log in two pieces gives the same facts at every split point" {
+    provide { std.sys.MemFs } {
+        let log = small_log()
+        let once = read_in_pieces(log, [])?
+        assert once == summary(facts_after(log))
+        let whole = lookout.model.LogFacts {}
+        let seen = no_ids()
+        catch_up(LOG, "a", mut whole, mut seen)?
+        assert whole.offset == log.len()
+        for at in 0..log.len() { assert read_in_pieces(log, [at])? == once }
+    }
+}
+
+test "reading a log a byte at a time gives the same facts" {
+    provide { std.sys.MemFs } {
+        let log = small_log()
+        let stops: Vec<u64> = []
+        for i in 0..log.len() { stops.push(i) }
+        assert read_in_pieces(log, stops)? == read_in_pieces(log, [])?
+    }
+}
+
+test "reading a log cut at random points gives the same facts" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs } {
+        let log = small_log()
+        let stops: Vec<u64> = []
+        for _ in 0..t.pick(8) { stops.push(t.pick(log.len())) }
+        stops.sort()
+        assert read_in_pieces(log, stops)? == read_in_pieces(log, [])?
+    }
+}
+
+test "random broken bytes never trap and never lose the good line after them" (seed: u64, mut t: std.Tape) {
+    let bytes: Vec<u8> = []
+    for _ in 0..20 {
+        // Half noise, half a real line with one byte damaged: noise alone rarely looks like JSON.
+        if t.bool() {
+            for b in t.bytes(60) { bytes.push(b) }
+        } else {
+            let real = std.bytes.of_str(said("m9", 1, call("t9", "${BROWSER}browser_batch", "{\"actions\":[{\"input\":{\"tabId\":1}}]}")))
+            real[t.pick(real.len() - 1)] = t.pick(256).to_u8()
+            for b in real { bytes.push(b) }
+        }
+        bytes.push(10u8)
+    }
+    for b in std.bytes.of_str(said("last", 1000000, call("end", "Read", "{}"))) { bytes.push(b) }
+    let f = lookout.model.LogFacts {}
+    let seen = no_ids()
+    let used = read_lines(bytes.view_of(), "a", mut f, mut seen)
+    assert used == bytes.len()
+    assert f.spend.written >= 1000000
+    assert f.steps[f.steps.len() - 1].call_id == "end"
+}
+
+test "a half written last line is picked up once it is finished" {
+    provide { std.sys.MemFs } {
+        let line = said("m1", 5, call("t1", "Read", "{}"))
+        let f = lookout.model.LogFacts {}
+        let seen = no_ids()
+        std.sys.write_text(LOG, "${line[0..line.len() - 1]}")?
+        catch_up(LOG, "a", mut f, mut seen)?
+        assert f.offset == 0
+        assert f.steps.len() == 0
+        std.sys.write_text(LOG, line)?
+        catch_up(LOG, "a", mut f, mut seen)?
+        assert f.spend.written == 5
+        assert f.steps.len() == 1
+    }
+}
+
+test "a log that shrinks is read again from the start" {
+    provide { std.sys.MemFs } {
+        let f = lookout.model.LogFacts {}
+        let seen = no_ids()
+        std.sys.write_text(LOG, small_log())?
+        catch_up(LOG, "a", mut f, mut seen)?
+        std.sys.write_text(LOG, said("m9", 3, call("new", "Read", "{}")))?
+        catch_up(LOG, "a", mut f, mut seen)?
+        assert f.spend.written == 3
+        assert f.steps.len() == 1
+        assert f.bad_lines == 0
+    }
+}
+
+priv fn long_line(length: u64) -> str {
+    let pad = "x"
+    while pad.len() < length { pad.push(pad.clone()) }
+    user("\"$pad\"")
+}
+
+test "a line longer than one chunk is read whole" {
+    provide { std.sys.MemFs } {
+        let log = long_line(5000000)
+        log.push(said("m1", 4, call("t1", "Read", "{}")))
+        std.sys.write_text(LOG, log)?
+        let f = lookout.model.LogFacts {}
+        let seen = no_ids()
+        catch_up(LOG, "a", mut f, mut seen)?
+        assert f.lines == 2
+        assert f.bad_lines == 0
+        assert f.spend.written == 4
+        assert f.offset == log.len()
+    }
+}
+
+@tag("slow")
+test "a line too long to hold is counted as bad and what follows is still read" {
+    provide { std.sys.MemFs } {
+        let log = long_line(70000000)
+        log.push(said("m1", 4, call("t1", "Read", "{}")))
+        std.sys.write_text(LOG, log)?
+        let f = lookout.model.LogFacts {}
+        let seen = no_ids()
+        catch_up(LOG, "a", mut f, mut seen)?
+        assert f.spend.written == 4
+        assert f.bad_lines >= 1
+        assert f.offset == log.len()
+    }
+}
+
+test "blank broken and non json lines are counted and never fatal" {
+    let f = facts_after("\n\n{\"type\":\n\u{1}\u{2}\nplain words\n[1]\n5\nnull\n{}\n${said("m1", 2, call("t", "Read", "{}"))}")
+    assert f.spend.written == 2
+    assert f.steps.len() == 1
+    assert f.bad_lines >= 3
+}
+
+test "fields that are null or missing do not spoil the line" {
+    let f = facts_after("{\"type\":\"assistant\",\"message\":{\"id\":\"m\",\"usage\":null,\"content\":null}}\n{\"type\":\"user\",\"message\":null}\n{\"type\":null}\n{\"type\":\"derived-from\",\"sessions\":null}\n{\"type\":\"derived-from\",\"sessions\":[{\"via\":null,\"id\":null},{\"via\":\"clear\",\"id\":null}]}\n")
+    assert f.bad_lines == 0
+    assert f.before_clear == ""
+}
+
+test "messages without an id still have their tokens counted" {
+    let none = "{\"type\":\"assistant\",\"message\":{\"usage\":{\"output_tokens\":3}}}\n"
+    let empty = "{\"type\":\"assistant\",\"message\":{\"id\":null,\"usage\":{\"output_tokens\":4}}}\n"
+    assert facts_after("$none$empty").spend.written == 7
+}
+
+test "a repeated message id counts its tokens once" {
+    let line = said("m1", 10, "{\"type\":\"text\",\"text\":\"a\"}")
+    assert facts_after("$line$line${answer("t")}$line").spend.written == 10
+}
+
+test "input fields of the wrong type read as empty" {
+    let f = facts_after(said("m", 1, call("t", "Bash", "{\"command\":5,\"description\":[1],\"file_path\":{}}")))
+    assert f.bad_lines == 0
+    assert f.steps[0].say.plain == "Running a command"
+}
+
+test "a browser call whose tab is null or not a number is kept without a tab" {
+    for tab in ["null", "\"5\"", "-1", "true"] {
+        let f = facts_after(said("m", 1, call("t", "${BROWSER}find", "{\"tabId\":$tab}")))
+        assert f.steps.len() == 1
+        assert f.tab_uses.len() == 0
+        assert f.ending is .ToolCall
+    }
+    assert facts_after(said("m", 1, call("t", "${BROWSER}navigate", "null"))).steps.len() == 1
+}
+
+test "a notebook edit names the notebook" {
+    let f = facts_after(said("m", 1, call("t", "NotebookEdit", "{\"notebook_path\":\"/a/b.ipynb\"}")))
+    assert f.steps[0].say.plain == "Changing b.ipynb"
+}
+
+test "content may be plain text or a list and the interrupted marker shows either way" {
+    assert facts_after(user("\"hi\"")).ending is .Text
+    assert facts_after(user("\"[Request interrupted by user]\"")).ending is .Interrupted
+    assert facts_after(user("[{\"type\":\"text\",\"text\":\"[Request interrupted by user for tool use]\"}]")).ending is .Interrupted
+    assert facts_after("${said("m", 1, call("t", "Read", "{}"))}${answer("t")}").ending is .ToolResult
+}
+
+test "a tool result finishes its own call and no other" {
+    let log = said("m1", 1, call("t1", "${BROWSER}find", "{\"tabId\":1}"))
+    log.push(said("m1", 1, call("t2", "${BROWSER}find", "{\"tabId\":2}")))
+    log.push(answer("t2"))
+    log.push(answer("unknown"))
+    let f = facts_after(log)
+    assert !f.steps[0].done
+    assert f.steps[1].done
+    assert f.tab_uses[0].end_ns == 0
+    assert f.tab_uses[1].end_ns == f.tab_uses[1].start_ns + 4000000000
+}
+
+test "a browser batch records every tab it touches once" {
+    let actions = "[{\"name\":\"computer\",\"input\":{\"tabId\":1}},{\"name\":\"find\",\"input\":{\"tabId\":2}},{\"name\":\"computer\",\"input\":{\"tabId\":1}},{\"name\":\"odd\"}]"
+    let f = facts_after(said("m", 1, call("t", "${BROWSER}browser_batch", "{\"actions\":$actions}")))
+    assert f.tab_uses.len() == 2
+    assert f.loose_ns == 0
+    assert facts_after(said("m", 1, call("t", "${BROWSER}browser_batch", "{\"actions\":\"oops\"}"))).steps.len() == 1
+}
+
+test "going to a page without naming a tab is remembered alone or inside a batch" {
+    assert facts_after(said("m", 1, call("t", "${BROWSER}navigate", "{\"url\":\"u\"}"))).loose_ns > 0
+    let batch = "{\"actions\":[{\"name\":\"navigate\",\"input\":{\"url\":\"u\"}}]}"
+    assert facts_after(said("m", 1, call("t", "${BROWSER}browser_batch", batch))).loose_ns > 0
+}
+
+test "only a clear link names the session before" {
+    let link = "{\"type\":\"derived-from\",\"sessions\":[{\"via\":\"compact\",\"id\":\"a\"},{\"via\":\"clear\",\"id\":\"b\"}]}\n"
+    assert facts_after(link).before_clear == "b"
+}

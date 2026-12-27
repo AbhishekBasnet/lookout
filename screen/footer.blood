@@ -1,0 +1,100 @@
+/// PURPOSE  Which keys are useful right now, shown along the bottom and clickable.
+/// WHY      Nobody should have to remember a key.
+/// RULES    The most needed hint comes first, because the last ones are dropped when narrow.
+/// EFFECTS  none
+namespace lookout.screen
+
+priv struct Hint { keys: str, does: str, tap: Tap }
+
+priv fn hint(keys: str, does: str, move tap: Tap) -> Hint { Hint { keys: keys.clone(), does: does.clone(), tap } }
+
+/// These four, N and ? fit in 80 columns, so how to open a page is always in sight.
+priv fn sessions_hints(s: State) -> Vec<Hint> {
+    if s.cursor is .Nothing { return [] }
+    [hint("↑↓", "Choose", .Nothing), hint("Enter", "Go to session", .Jump), hint("→", "See more", .Open)]
+}
+
+priv fn session_page_hints(s: State, pid: u64, width: u64) -> Vec<Hint> {
+    let out: Vec<Hint> = [hint("Enter", "Go to session", .Jump), hint("Esc", "Back", .Back)]
+    let helpers = if find_session(s, pid) is .Some(x) { x.helpers.len() } else { 0 }
+    let two = width >= TWO_PANELS
+    // With the left panel lit the arrows scroll it, helpers or not.
+    let arrows_pick = helpers > 0 && !(two && s.side is .Left)
+    if s.cursor is .Helper { pid: _, id: _ } { out.push(hint("→", "Open helper", .Open)) }
+    else if arrows_pick { out.push(hint("↑↓", "Pick a helper", .Nothing)) }
+    out.push(if arrows_pick { hint("PgDn", "Scroll", .Nothing) } else { hint("↑↓", "Scroll", .Nothing) })
+    if two { out.push(hint("Tab", "Other list", .Nothing)) }
+    if has_files(s, pid) { out.push(hint("F", "Files", .Nothing)) }
+    out
+}
+
+priv fn has_files(s: State, pid: u64) -> bool {
+    if find_session(s, pid) is .Some(x) && !x.log_found { return false }
+    let .Some(found) = s.files.get_view(pid) else { return false }
+    !found.rows.is_empty()
+}
+
+/// Before the first look there is nothing to choose, open or detail.
+priv fn loading_hints(s: State) -> Vec<Hint> {
+    let out: Vec<Hint> = match s.page {
+        .Help => [hint("Esc", "Back", .Back), hint("↑↓", "Scroll", .Nothing), hide_hint(s)],
+        .Browser => [hint("Esc", "Back", .Back), hint("?", "Help", .Tab { index: 2 }), hide_hint(s)],
+        .Sessions => [hint("?", "Help", .Tab { index: 2 }), hide_hint(s)],
+        .Session { pid: _ } => [],
+        .Helper { pid: _, id: _ } => [],
+        .Closed => [],
+    }
+    out
+}
+
+priv fn hide_hint(s: State) -> Hint { hint("H", match s.privacy { .Open => "Hide names", .Hidden => "Show names" }, .Nothing) }
+
+/// `width` is that of the frame being drawn.
+priv fn hints_of(s: State, width: u64) -> Vec<Hint> {
+    if s.shown is .None { return loading_hints(s) }
+    let out: Vec<Hint> = match s.page {
+        .Sessions => sessions_hints(s),
+        .Session { pid } => session_page_hints(s, pid, width),
+        .Helper { pid: _, id: _ } => [hint("Enter", "Go to session", .Jump), hint("Esc", "Back", .Back), hint("↑↓", "Scroll", .Nothing)],
+        .Closed => [hint("Esc", "Back", .Back)],
+        .Browser => [hint("Esc", "Back", .Back), hint("↑↓", "Scroll", .Nothing)],
+        .Help => [hint("Esc", "Back", .Back), hint("↑↓", "Scroll", .Nothing)],
+    }
+    if others_waiting(s) { out.push(hint("N", "Needs you", .Session { pid: needy(s)[0] })) }
+    if !(s.page is .Help) { out.push(hint("?", "Help", .Tab { index: 2 })) }
+    if !(s.page is .Browser) { out.push(hint("B", "Browser", .Tab { index: 1 })) }
+    out.push(hide_hint(s))
+    out.push(hint("D", if is_technical(s) { "Details off" } else { "Details" }, .Nothing))
+    out
+}
+
+/// On the page of the only session that waits, N would lead nowhere.
+priv fn others_waiting(s: State) -> bool {
+    let here = match s.page { .Session { pid } => pid, .Helper { pid, id: _ } => pid, .Sessions => 0, .Browser => 0, .Help => 0, .Closed => 0 }
+    for pid in needy(s) { if pid != here { return true } }
+    false
+}
+
+/// When it is narrow later hints are left out, but never Quit, which has the right-hand corner.
+priv fn paint_footer(mut v: tui.View<lookout.model.Msg>, s: State, width: u64) {
+    let hints = hints_of(s, width)
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), background: panel_color() }) { mut v =>
+        v.text(" ", tui.TextOptions {})
+        let room = width - std.num.min(width, 9)
+        for h in hints {
+            let needed = spans_width(key_hint(h.keys, h.does)) + 3
+            if needed > room { break }
+            room -= needed
+            paint_hint(mut v, h)
+            v.text("   ", tui.TextOptions {})
+        }
+        v.spacer(.Fill, .Fixed(1))
+        paint_hint(mut v, hint("Q", "Quit", .Nothing))
+        v.text(" ", tui.TextOptions {})
+    }
+}
+
+priv fn paint_hint(mut v: tui.View<lookout.model.Msg>, h: Hint) {
+    paint_spans(mut v, key_hint(h.keys, h.does), panel_color())
+    if message_of(h.tap) is .Some(m) { v.on_click(m.clone()) }
+}

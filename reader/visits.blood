@@ -1,0 +1,153 @@
+/// PURPOSE  Fold the files and folders that tool calls name into LogFacts.visits, and keep
+///          the per-log index that makes this cheap.
+/// WHY      A person wants to see everything an agent opened or changed. The index stays in
+///          Memory, because LogFacts is copied into every Snapshot.
+/// RULES    A call's files are added when its result arrives, so a refused call adds nothing
+///          and a running one is not listed yet (it is in `deeds`). A call that failed adds
+///          nothing, except a shell command, which may have done part of its work.
+///          Past KEEP_VISITS the paths used longest ago are left out and only counted. One that
+///          comes back is counted from 1 again, so its `times` and `touch` can be too low.
+/// EFFECTS  none
+namespace lookout.reader
+
+priv const KEEP_VISITS: u64 = 1000
+// Room above the cap, so that old paths are dropped in batches and not one sort per path.
+priv const SLACK: u64 = 250
+priv const LONGEST_PATH: u64 = 400
+// Calls that never got a result, for instance because Claude Code was closed.
+priv const MOST_WAITING: u64 = 200
+
+priv struct Waiting { at_ns: i64, places: Vec<lookout.model.Place>, partial: bool }
+
+priv struct Held { visit: lookout.model.Visit, seq: u64 }
+
+/// What is remembered about one log's calls. Starts again with the log.
+priv struct Acts {
+    // Every call id seen, so that a call written twice counts once.
+    calls: std.Set<str>,
+    // Calls here that are copies from another log of the session. See once.blood.
+    skip: std.Set<str>,
+    pending: std.Map<str, Waiting>,
+    // Ids answered by the line being read; settled once we know whether they failed.
+    answered: Vec<str>,
+    held: std.Map<str, Held>,
+    // Marks of the paths left out, to count each only once without keeping it.
+    dropped: std.Set<u64>,
+    seq: u64,
+    changed: bool,
+}
+
+priv fn no_acts() -> Acts {
+    Acts { calls: std.Set.new<str>(), skip: std.Set.new<str>(), pending: std.Map.new<str, Waiting>(), answered: [], held: std.Map.new<str, Held>(), dropped: std.Set.new<u64>(), seq: 0, changed: false }
+}
+
+/// False for a call that was already read, here or in the log this one copied it from.
+priv fn first_time(id: str, mut acts: Acts) -> bool {
+    id.is_empty() || (acts.calls.insert(id.clone()) && !acts.skip.contains(id))
+}
+
+priv fn wait_for_result(id: str, at_ns: i64, move places: Vec<lookout.model.Place>, partial: bool, mut acts: Acts) {
+    if places.is_empty() || id.is_empty() { return }
+    if acts.pending.len() >= MOST_WAITING { acts.pending = std.Map.new<str, Waiting>() }
+    acts.pending.insert(id.clone(), Waiting { at_ns, places, partial })
+}
+
+priv fn settle_failed(id: str, may_have_run: bool, mut acts: Acts) {
+    if acts.pending.remove(id) is .Some(w) {
+        if may_have_run && w.partial { add_places(w, mut acts) }
+    }
+}
+
+/// The calls answered by this line that did not fail.
+priv fn settle(mut acts: Acts) {
+    for id in std.mem.take(mut acts.answered) {
+        if acts.pending.remove(id) is .Some(w) { add_places(w, mut acts) }
+    }
+}
+
+priv fn stronger(a: lookout.model.Touch, b: lookout.model.Touch) -> lookout.model.Touch {
+    if strength(a) >= strength(b) { a } else { b }
+}
+
+priv fn strength(t: lookout.model.Touch) -> u64 {
+    match t {
+        .Looked => 0,
+        .Changed => 1,
+        .Deleted => 2,
+    }
+}
+
+priv fn add_places(w: Waiting, mut acts: Acts) {
+    // One call naming a path twice counts once.
+    let once = std.Map.new<str, lookout.model.Place>()
+    for p in w.places {
+        let path = safe_path(p.path)
+        if path.is_empty() { continue }
+        let touch = p.touch
+        let is_folder = p.is_folder
+        if once.remove(path) is .Some(before) {
+            touch = stronger(touch, before.touch)
+            is_folder = is_folder || before.is_folder
+        }
+        once.insert(path.clone(), lookout.model.Place { path, touch, is_folder })
+    }
+    for path in once.keys_view() {
+        if once.get_view(path) is .Some(p) { add_visit(p.path, p.touch, p.is_folder, w.at_ns, mut acts) }
+    }
+}
+
+priv fn add_visit(path: str, touch: lookout.model.Touch, is_folder: bool, at_ns: i64, mut acts: Acts) {
+    let v = lookout.model.Visit { path: path.clone(), touch, is_folder, times: 1, at_ns }
+    if acts.held.remove(path) is .Some(before) {
+        v.times = before.visit.times + 1
+        v.touch = stronger(touch, before.visit.touch)
+        v.is_folder = is_folder || before.visit.is_folder
+        v.at_ns = std.num.max(at_ns, before.visit.at_ns)
+    } else {
+        let _ = acts.dropped.remove(mark_of(path))
+    }
+    acts.seq += 1
+    acts.held.insert(path.clone(), Held { visit: v, seq: acts.seq })
+    acts.changed = true
+    if acts.held.len() > KEEP_VISITS + SLACK { drop_oldest(mut acts) }
+}
+
+/// Every held path, the one used longest ago first.
+priv fn by_age(acts: Acts) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for path in acts.held.keys_view() {
+        if acts.held.get_view(path) is .Some(h) { out.push((h.seq, path.clone())) }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+priv fn drop_oldest(mut acts: Acts) {
+    let all = by_age(acts)
+    for i in 0..all.len() - KEEP_VISITS {
+        let _ = acts.held.remove(all[i].1)
+        let _ = acts.dropped.insert(mark_of(all[i].1))
+    }
+}
+
+/// Rewrites `f.visits` if anything was added: most recently used last.
+priv fn publish_visits(mut f: lookout.model.LogFacts, mut acts: Acts) {
+    if !acts.changed { return }
+    acts.changed = false
+    let all = by_age(acts)
+    let skip = if all.len() > KEEP_VISITS { all.len() - KEEP_VISITS } else { 0 }
+    let out: Vec<lookout.model.Visit> = []
+    for i in skip..all.len() {
+        if acts.held.get_view(all[i].1) is .Some(h) { out.push(h.visit.clone()) }
+    }
+    f.visits = out
+    f.more_visits = acts.dropped.len() + skip
+}
+
+/// FNV-1a. Two paths sharing a mark would only make the count of left out paths one short.
+@overflow(wrap)
+priv fn mark_of(path: str) -> u64 {
+    let mark = 14695981039346656037u64
+    for i in 0..path.len() { mark = (mark ^ std.text.byte(path, i).to_u64()) * 1099511628211u64 }
+    mark
+}

@@ -1,0 +1,93 @@
+/// PURPOSE  Find the program a simple command really runs, past `sudo`, `env`, `timeout` and friends.
+/// WHY      `nohup timeout 9 /usr/bin/rm` deletes, and must be judged as `rm`.
+/// EFFECTS  none
+/// TO ADD A WRAPPER  add its name to `WRAPPERS`, and its options that take a value to `valued`.
+namespace lookout.model
+
+priv const KEYWORDS: [str; 9] = ["if", "then", "elif", "else", "do", "while", "until", "!", "{"]
+priv const WRAPPERS: [str; 14] = ["sudo", "doas", "pkexec", "env", "timeout", "gtimeout", "nohup", "time", "command", "xargs", "nice", "setsid", "stdbuf", "exec"]
+
+/// `name` is without its folder, `path` as written. `args` is what follows it.
+priv struct Run { name: str, path: str, args: Vec<Word>, admin: bool, listed: bool, sets: Vec<Word> }
+
+/// The part after the last `/`.
+priv fn base_name(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    let start = end
+    while start > 0 && path.byte(start - 1) != '/' { start -= 1 }
+    path[start..end].clone()
+}
+
+priv fn copy_word(w: Word) -> Word { Word { text: w.text.clone(), var: w.var, glob: w.glob } }
+
+/// The options of a wrapper that take the next word as their value.
+priv fn valued(wrapper: str) -> str {
+    match wrapper {
+        "sudo" => " -u -g -h -p -C -D -r -t -U ",
+        "doas" => " -u -C ",
+        "env" => " -u -C -S ",
+        "timeout" | "gtimeout" => " -s -k ",
+        "xargs" => " -I -n -P -d -a -L -E -s ",
+        "nice" => " -n ",
+        "exec" => " -a ",
+        _ => "",
+    }
+}
+
+priv fn is_assignment(text: str) -> bool {
+    let i = 0u64
+    while i < text.len() && is_name_byte(text.byte(i)) { i += 1 }
+    if i == 0 || text.byte(0) >= '0' && text.byte(0) <= '9' { return false }
+    at_byte(text, i) == '=' || at_byte(text, i) == '+' && at_byte(text, i + 1) == '='
+}
+
+priv fn unwrap_cmd(words: [Word]) -> Run {
+    let run = Run { name: "", path: "", args: [], admin: false, listed: false, sets: [] }
+    let i = 0u64
+    let wrapper: str = ""
+    let skip_one = false
+    while i < words.len() {
+        let w = words[i].text.clone()
+        if !wrapper.is_empty() && w.starts_with("-") && w.len() > 1 {
+            // `command -v x` only asks where x is.
+            if wrapper == "command" && (w == "-v" || w == "-V") { run.name = "which"; return run }
+            if valued(wrapper).contains(" $w ") { i += 1 }
+            i += 1
+            continue
+        }
+        if skip_one {
+            skip_one = false
+            i += 1
+            continue
+        }
+        if is_assignment(w) {
+            run.sets.push(copy_word(words[i]))
+            i += 1
+            continue
+        }
+        if name_in(w, KEYWORDS) {
+            i += 1
+            continue
+        }
+        let name = base_name(w)
+        if !name_in(name, WRAPPERS) { break }
+        if name == "sudo" || name == "doas" || name == "pkexec" { run.admin = true }
+        if name == "xargs" { run.listed = true }
+        skip_one = name == "timeout" || name == "gtimeout"
+        wrapper = name
+        i += 1
+    }
+    if i >= words.len() {
+        // A wrapper with nothing to wrap, such as plain `env`, is the program.
+        run.name = wrapper.clone()
+        return run
+    }
+    run.path = words[i].text.clone()
+    run.name = base_name(run.path)
+    run.args = Vec.with_capacity(words.len() - i)
+    for k in (i + 1)..words.len() { run.args.push(copy_word(words[k])) }
+    // What `xargs` adds is not known until it runs.
+    if run.listed { run.args.push(Word { text: "$$listed", var: true }) }
+    run
+}

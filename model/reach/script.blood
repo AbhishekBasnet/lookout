@@ -1,0 +1,38 @@
+/// PURPOSE  Spot deleting in a script's own text, when it is given on the command line.
+/// WHY      `python3 -c` can delete a home folder with no `rm` in sight.
+/// RULES    Only a hint: code isn't read. Text that merely mentions `rm` is not a delete.
+/// EFFECTS  none
+namespace lookout.model
+
+priv const DELETES: [str; 6] = ["rmtree", "os.remove", "os.unlink", "rmSync", "unlinkSync", ".unlink()"]
+/// What can take a whole folder: its first argument is looked at.
+priv const TREE_CALLS: [str; 3] = ["rmtree(", "rmSync(", "fs.rm("]
+
+priv fn script_hint(sh: Shell, code: str, mut f: Found) {
+    let shells_out = code.contains("system(") || code.contains("subprocess") || code.contains("execSync")
+    let deletes = shells_out && code.contains("rm -rf")
+    for w in DELETES { if code.contains(w) { deletes = true } }
+    if !deletes { return }
+    f.careful("Runs a script that can delete files")
+    for call in TREE_CALLS { if deletes_outside(sh, code, call) { f.danger("Runs a script that deletes a folder outside the project") } }
+}
+
+/// Whether the folder written right after `call` is in your home or the system.
+priv fn deletes_outside(sh: Shell, code: str, call: str) -> bool {
+    let parts = code.split(call)
+    for i in 1..parts.len() {
+        let rest: view str = parts[i]
+        let at = 0u64
+        for wrap in ["os.path.expanduser(", "path.expanduser(", "Path("] { if rest.starts_with(wrap) { at = wrap.len() } }
+        let quote = at_byte(rest, at)
+        if quote != '"' && quote != '\'' { continue }
+        let end = find_byte_from(rest, at + 1, quote)
+        if end - at > 300 { continue }
+        let s = spot_of(sh, Word { text: rest[(at + 1)..end].clone() })
+        match s.zone {
+            .Home | .InHome | .System | .Root | .Elsewhere => return true,
+            .Null | .Temp | .Project | .ProjectRoot | .Device | .Unknown => {},
+        }
+    }
+    false
+}

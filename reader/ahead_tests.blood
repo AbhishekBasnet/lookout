@@ -1,0 +1,125 @@
+namespace lookout.reader
+
+/// A call's result line, so that its files are counted.
+priv fn answered(seconds: i64, id: str) -> str needs { std.sys.Clock } {
+    "{\"type\":\"user\",\"timestamp\":\"${ago(seconds)}\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"$id\"}]}}\n"
+}
+
+priv fn read_and_remove() -> str needs { std.sys.Clock } {
+    let read = logged(40, "m1", "Read", "{\"file_path\":\"/w/a.txt\"}")
+    let gone = logged(30, "m2", "Bash", "{\"command\":\"rm -rf /home/someone/data\"}")
+    "$read${answered(39, "m1")}$gone${answered(29, "m2")}"
+}
+
+/// Everything a session shows that reading early or a copied call could change.
+priv fn told(s: lookout.model.Session) -> str {
+    let out = "${s.id} ${s.pulse} ${facts_told(s.facts)}"
+    for h in s.helpers { out = "$out | ${h.id} ${h.job} ${h.state} ${facts_told(h.facts)}" }
+    out
+}
+
+priv fn facts_told(f: lookout.model.LogFacts) -> str {
+    let calls = ""
+    for d in f.deeds { calls = "$calls d:${d.call_id}:${d.done}" }
+    for d in f.risky { calls = "$calls r:${d.call_id}:${d.done}" }
+    for st in f.steps { calls = "$calls s:${st.call_id}:${st.done}" }
+    "${f.lines} ${f.spend} ${f.visits} ${f.more_visits} ${f.recent_calls.len()} $calls"
+}
+
+priv fn all_told(snap: lookout.model.Snapshot) -> str {
+    let out = "${snap.problem} unread ${snap.unread.len()}"
+    for s in snap.sessions { out = "$out\n${told(s)}" }
+    out
+}
+
+/// A session with a helper that is a fork of it, and a second fork of the first.
+priv fn forked(home: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let me = own_pid()?
+    live_session(home, me, "s1", "")?
+    std.sys.write_text("$home/.claude/projects/-w/s1.jsonl", read_and_remove())?
+    let own = logged(20, "m3", "Read", "{\"file_path\":\"/w/b.txt\"}")
+    helper(home, "s1", "a", "fork", "${read_and_remove()}$own${answered(19, "m3")}")?
+    helper(home, "s1", "b", "fork of a fork", "$own${answered(19, "m3")}")?
+}
+
+test "a call copied into a fork counts once" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("lookout")?
+        let home = temp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        forked(home)?
+        let snap = one_look(home)
+        let s = snap.sessions[0].clone()
+        assert s.facts.deeds.len() == 2
+        assert s.facts.risky.len() == 1 && s.facts.steps.len() == 2
+        assert s.facts.visits.len() >= 2
+        for v in s.facts.visits { assert v.times == 1 }
+        let total = 0u64
+        for n in s.pulse { total += n }
+        assert total == 3
+        let own = 0u64
+        for h in s.helpers {
+            own += h.facts.steps.len()
+            assert h.facts.risky.len() == 0
+            for v in h.facts.visits { assert v.path == "/w/b.txt" && v.times == 1 }
+        }
+        // Only the first fork keeps the call both forks hold.
+        assert own == 1
+    }
+}
+
+test "copies are dropped the same by a memory that saw the logs grow" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("lookout")?
+        let home = temp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let me = own_pid()?
+        live_session(home, me, "s1", "")?
+        let main = "$home/.claude/projects/-w/s1.jsonl"
+        // The fork is seen before the main log holds the calls it copied.
+        helper(home, "s1", "a", "fork", read_and_remove())?
+        let memory = Memory.new()
+        let before = look(home, mut memory)
+        assert before.sessions[0].helpers[0].facts.deeds.len() == 2
+        std.sys.write_text(main, read_and_remove())?
+        let after = look(home, mut memory)
+        assert after.sessions[0].helpers[0].facts.deeds.len() == 0
+        assert all_told(after) == all_told(one_look(home))
+        // And they come back if the log they were copied from starts again without them.
+        std.sys.write_text(main, "")?
+        assert all_told(look(home, mut memory)) == all_told(one_look(home))
+    }
+}
+
+test "reading ahead says each session and changes nothing about the look" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("lookout")?
+        let home = temp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        forked(home)?
+        note(home, "s1", "b", "not json")?
+        let memory = Memory.new()
+        let steps = begin(home, mut memory)
+        assert steps.len() == 1
+        assert steps[0].name == "w" && !steps[0].done
+        assert steps[0].bytes > read_and_remove().len()
+        read_ahead(home, 999999999, mut memory, { => false })
+        read_ahead(home, steps[0].pid, mut memory, { => true })
+        assert memory.logs.len() == 0
+        read_ahead(home, steps[0].pid, mut memory, { => false })
+        let warm = look(home, mut memory)
+        assert warm.unread.len() == 1
+        assert all_told(warm) == all_told(one_look(home))
+    }
+}
+
+test "nothing to list gives no steps and leaves the words to the look" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("lookout")?
+        let home = temp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let memory = Memory.new()
+        assert begin(home, mut memory).len() == 0
+        assert std.text.contains(look(home, mut memory).problem, "I can't find")
+    }
+}

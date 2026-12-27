@@ -1,0 +1,125 @@
+namespace lookout.screen
+
+/// A working session and two helpers that did things of every outcome.
+priv fn busy_session() -> lookout.model.Session {
+    let x = a_session(1, "Garden", .Working, [a_helper("h1", "Find slow pages", .Working, "Reading gallery.ts", false), a_helper("h2", "Compare libraries", .Finished, "Searching the web", true)])
+    let wipe = a_deed("a", 720, "Shell commands", "Running a command: Clean the build", [.Project, .YourFiles], true, .Dangerous, "deletes files for good")
+    let refused = a_deed("b", 300, "Shell commands", "Running a command: Install a package", [.Software, .Admin], true, .Careful, "installs software")
+    refused.refusal = .ByPerson
+    let failed = a_deed("c", 200, "Python script", "Running a script", [.System], true, .Careful, "changes system settings")
+    failed.failed = true
+    let running = a_deed("r", 720, "Python script", "Running a command: Start the server", [.Programs, .Internet], false, .Ordinary, "")
+    running.done = false
+    x.facts.deeds = [wipe.clone(), refused, failed, running]
+    x.facts.risky = [wipe]
+    x
+}
+
+priv fn page_of(move x: lookout.model.Session) -> State {
+    let s = started([move x])
+    key(mut s, terminal.KEY_RIGHT)
+    s
+}
+
+test "risky commands say who, why and what became of them" {
+    let text = screen_at(page_of(busy_session()), 100, 120)
+    for part in ["Risky commands", "1 dangerous · 2 careful", "▲ Dangerous  deletes files for good", "12 min ago", "Main session · Running a command: Clean the build",
+        "Not run: installs software", "You didn't let it. It did not run.", "so it may have done only part of it", "What it reaches", "Running now and recently",
+        "running for 12 min", "can't see inside scripts"] { assert shows(text, part) }
+    assert !shows(text, "[full]")
+}
+
+test "dangerous comes before careful, and exact commands need details" {
+    let s = page_of(busy_session())
+    let text = screen_at(s, 100, 120)
+    assert shows(std.text.split_once(text, "Dangerous  deletes")?.after, "Careful")
+    key(mut s, 'd')
+    assert shows(screen_at(s, 100, 120), "[full]")
+}
+
+test "a stopped call reaches nothing, and each layer says looked or changed" {
+    let text = screen_at(page_of(busy_session()), 100, 120)
+    assert shows(row_of(text, "Installed software"), "not seen") && shows(row_of(text, "Disks and devices"), "not seen")
+    assert shows(row_of(text, "System settings"), "tried to change")
+    assert shows(row_of(text, "Your other files"), "maybe changed") && shows(row_of(text, "Your other files"), "Main session")
+}
+
+priv fn row_of(text: str, part: str) -> str {
+    for row in text.split("\n") { if shows(row, part) { return row.clone() } }
+    ""
+}
+
+test "nothing risky is never called safe" {
+    let text = screen_at(page_of(a_session(1, "Garden", .Working, [])), 100, 70)
+    assert shows(text, "Nothing risky spotted in what I can see") && !shows(text, "safe")
+}
+
+test "a recent dangerous command is in sight at 80 by 24, with the question, cache and cost" {
+    let x = busy_session()
+    x.state = .Resting
+    x.facts.talk = lookout.model.Talk { asked: std.text.repeat("Make the photo page load faster. ", 12), asked_ns: NOW_NS - 3000, reply: std.text.repeat("The photo page now loads small pictures first. ", 12), question: std.text.repeat("Shall I do the same for the albums? ", 9), reply_ns: NOW_NS - 2000 }
+    x.cache = .Warm(2520)
+    x.warnings = [lookout.model.TabWarning { tab: 2, first: "one", second: "two", at_ns: NOW_NS, no_tab: false }]
+    let text = screen_at(page_of(x), 80, 24)
+    for part in ["▲ Dangerous: deletes files for good", "Shall I do the same", "Warm, about 42 min left", "1.2M in"] { assert shows(text, part) }
+}
+
+test "the line near the top is only for the last hour" {
+    let x = busy_session()
+    x.facts.deeds = [a_deed("o", 4000, "Shell commands", "Running a command", [.Project], true, .Dangerous, "deletes files")]
+    x.facts.risky = []
+    assert !shows(screen_at(page_of(x), 80, 24), "▲ Dangerous:")
+}
+
+test "a call without a result is only running while its agent works" {
+    let x = busy_session()
+    x.state = .Resting
+    let text = screen_at(page_of(x), 100, 120)
+    assert !shows(text, "running for") && shows(text, "no result seen")
+}
+
+test "three errors in a row get one calm line" {
+    let x = a_session(1, "Garden", .Working, [])
+    for i in 0..4i64 {
+        let d = a_deed("e$i", 100 - i, "Shell commands", "Running a command", [.Project], false, .Ordinary, "")
+        d.failed = i > 0
+        x.facts.deeds.push(d)
+    }
+    assert shows(screen_at(page_of(x.clone()), 100, 70), "The last 3 things the main session tried reported an error.")
+    x.facts.deeds[3].failed = false
+    assert !shows(screen_at(page_of(x), 100, 70), "tried reported")
+}
+
+test "programs left running show how long, memory and address" {
+    let x = a_session(1, "Garden", .Working, [])
+    x.programs = [lookout.model.Program { pid: 9, name: "node server.js", age_s: 7800, memory_kb: 348160, ports: [3000] }]
+    let text = screen_at(page_of(x), 100, 70)
+    for part in ["Open on your computer now", "node server.js", "on for 2 hr 10 min", "localhost:3000 · 340 MB of memory", "may have left these on"] { assert shows(text, part) }
+}
+
+test "a change over several layers is only maybe, until one call or a file settles it" {
+    let x = a_session(1, "Garden", .Working, [])
+    x.facts.deeds = [a_deed("m", 60, "Shell commands", "Running a command", [.Project, .System, .Admin], true, .Ordinary, "")]
+    let text = screen_at(page_of(x.clone()), 100, 70)
+    for layer in ["Project files", "System settings", "Administrator rights"] { assert shows(row_of(text, layer), "maybe changed") }
+    x.facts.visits = [a_visit("/home/ann/work/Garden/a.txt", .Changed, 50), a_visit("/etc/hosts", .Looked, 40)]
+    x.facts.deeds.push(a_deed("o", 30, "Shell commands", "Running a command", [.Admin], true, .Ordinary, ""))
+    let s = page_of(x)
+    for hidden in [false, true] {
+        if hidden { key(mut s, 'h') }
+        let after = screen_at(s, 100, 70)
+        assert !shows(row_of(after, "Project files"), "maybe") && shows(row_of(after, "Project files"), "changed")
+        assert !shows(row_of(after, "Administrator rights"), "maybe") && shows(row_of(after, "Administrator rights"), "changed")
+        assert shows(row_of(after, "System settings"), "maybe changed")
+    }
+}
+
+test "a helper's name is quoted in the error line" {
+    let x = a_session(1, "Garden", .Working, [a_helper("h1", "Shrink the thumbnails", .Working, "Reading a", true)])
+    for i in 0..4i64 {
+        let d = a_deed("e$i", 100 - i, "Shell commands", "Running a command", [.Project], false, .Ordinary, "")
+        d.failed = true
+        x.helpers[0].facts.deeds.push(d)
+    }
+    assert shows(screen_at(page_of(x), 100, 70), "The last 4 things \"Shrink the thumbnails\" tried reported an error.")
+}

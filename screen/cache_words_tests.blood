@@ -1,0 +1,81 @@
+namespace lookout.screen
+
+const EVERY_CACHE: Vec<lookout.model.CacheState> = [.NotKnown, .NothingSaved, .Shortened, .InUse, .Warm(2520), .RunningOut(500), .RunningOut(59), .ProbablyCold, .Cold(7200)]
+
+priv fn cached(state: lookout.model.SessionState, cache: lookout.model.CacheState, size: lookout.model.TalkSize) -> lookout.model.Session {
+    let x = a_session(1, "Garden", state, [])
+    x.facts.saved = .Since { at_ns: 1, keep: .OneHour }
+    x.facts.steps = [a_step("Reading notes.md", 30, true)]
+    x.cache = cache
+    x.size = size
+    x
+}
+
+test "each cache state has its own words" {
+    let words = ["Not known", "Nothing saved yet", "Starts again with your next message", "In use", "Warm, about 42 min left", "Warm, about 8 min left", "Warm, less than 1 min left", "Probably cold", "Cold for 2 hr 0 min"]
+    for i in 0..EVERY_CACHE.len() { assert text_of(cache_line(cached(.Resting, EVERY_CACHE[i], .Short), 76)).ends_with(words[i]) }
+}
+
+test "the bar is the time left over the time it is kept" {
+    let x = cached(.Resting, .Warm(1800), .Short)
+    assert shows(text_of(cache_line(x, 45)), " ━━━━────  Warm")
+    x.facts.saved = .Since { at_ns: 1, keep: .FiveMinutes }
+    x.cache = .Warm(300)
+    assert !shows(text_of(cache_line(x, 60)), "─")
+}
+
+test "the cache is never drawn in a colour that means a state" {
+    for cache in EVERY_CACHE {
+        let x = cached(.Resting, cache, .Long)
+        for s in cache_line(x, 76).spans { assert s.ink != needs_ink() && s.ink != working_ink() && s.ink != trouble_ink() }
+        for s in card_extra(x) { assert s.ink == faint_ink() }
+    }
+}
+
+test "advice is given only when it is the person's turn" {
+    for cache in EVERY_CACHE {
+        assert cache_advice(cached(.Working, cache, .Long), NOW_NS).is_empty()
+        assert cache_note(cached(.Working, cache, .Long)).is_empty()
+    }
+    assert cache_advice(cached(.Resting, .RunningOut(500), .Short), NOW_NS).starts_with("Reply before then")
+    let paused = cached(.Resting, .RunningOut(500), .Short)
+    paused.facts.limit_ends_ns = NOW_NS + 7800000000000
+    assert cache_advice(paused, NOW_NS).is_empty()
+    let waiting = cached(.Resting, .RunningOut(500), .Short)
+    waiting.facts.awaited_helpers = 2
+    assert cache_advice(waiting, NOW_NS).is_empty()
+}
+
+test "clearing is offered only for a new topic, in a long, cold, resting session" {
+    let long = cache_advice(cached(.Resting, .Cold(7200), .Long), NOW_NS)
+    assert shows(long, "Nothing is lost.") && shows(long, "Only if you are starting a new topic: /clear") && shows(long, "no longer sees this conversation")
+    assert !shows(cache_advice(cached(.Resting, .Cold(7200), .Medium), NOW_NS), "/clear")
+    assert !shows(cache_advice(cached(.NeedsYou, .Cold(7200), .Long), NOW_NS), "/clear")
+    let waiting = cached(.Resting, .Cold(7200), .Long)
+    waiting.facts.awaited_helpers = 2
+    assert !shows(cache_advice(waiting, NOW_NS), "/clear")
+    assert !shows(cache_advice(cached(.Resting, .ProbablyCold, .Long), NOW_NS), "/clear")
+}
+
+test "no cache words claim a speed or a cost, or ask to keep it warm" {
+    for state in [lookout.model.SessionState.NeedsYou, .Working, .Resting, .Unknown] {
+        for cache in EVERY_CACHE {
+            let said = "${cache_advice(cached(state, cache, .Long), NOW_NS)} ${cache_note(cached(state, cache, .Long))}"
+            for word in ["slow", "fast", "cost", "plan", "keep it warm"] { assert !shows(said, word) }
+        }
+    }
+}
+
+test "a card says how long the cache lasts and that a question is waiting" {
+    let x = cached(.Resting, .Warm(2520), .Short)
+    x.facts.talk = lookout.model.Talk { asked: "zzasked", asked_ns: 1, reply: "zzreply", question: "zzquestion?", reply_ns: 2 }
+    for (cols, rows) in [(80u16, 24u16), (100u16, 30u16), (160u16, 50u16)] {
+        let text = screen_at(started([x.clone()]), cols, rows)
+        assert shows(text, "last reply ends with a question") && shows(text, "cache 42 min")
+        assert !shows(text, "zz")
+    }
+    x.cache = .Cold(9000)
+    assert shows(screen_at(started([x.clone()]), 80, 24), "cache cold")
+    x.facts.limit_ends_ns = NOW_NS + 7800000000000
+    assert shows(screen_at(started([x]), 100, 30), "usage limit, back in 2 hr 10 min")
+}

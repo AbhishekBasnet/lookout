@@ -1,0 +1,47 @@
+namespace lookout.screen
+
+test "a card's extra sits whole at the right end of the row above the cost, at every width" {
+    let s = started(usual())
+    let extra: Vec<Span> = [span("warm 41 min", soft_ink())]
+    for x in sessions_of(s) {
+        for width in 40..120u64 {
+            let rows = session_card(s, x, .Card, 5, extra, width)
+            let above = rows[rows.len() - 2]
+            assert text_of(above).ends_with("warm 41 min ") && spans_width(above.spans) == width
+            let cost = rows[rows.len() - 1]
+            assert shows(text_of(cost), "output tokens") && spans_width(cost.spans) <= width
+        }
+    }
+}
+
+test "an idle session has a smaller card and no empty graph" {
+    let s = started(usual())
+    let x = a_session(9, "Blog", .Resting, [])
+    x.pulse = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let rows = session_card(s, x, .Card, 5, [], 60)
+    assert rows.len() == 3 && shows(text_of(rows[2]), "output tokens")
+    x.pulse = [0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    assert session_card(s, x, .Card, 5, [], 60).len() == 4
+    // With nothing used there is no cost row either.
+    x.facts.spend = lookout.model.Spend {}
+    x.pulse = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert session_card(s, x, .Card, 5, [], 60).len() == 2
+}
+
+test "the bar at the top says all is well only when every session is known to be" {
+    let calm: Vec<lookout.model.Session> = [a_session(1, "Garden", .Working, []), a_session(3, "Blog", .Resting, [])]
+    assert shows(screen_at(started(calm.clone()), 80, 24), "Nothing needs you right now")
+    assert !shows(screen_at(started(usual()), 80, 24), "Nothing needs you right now")
+    calm[1].state = .Unknown
+    assert !shows(screen_at(started(calm), 80, 24), "Nothing needs you right now")
+    let snap = a_snapshot([a_session(1, "Garden", .Working, [])])
+    snap.unread = ["/home/x/one.jsonl"]
+    let s = State.new("%99")
+    update(mut s, .Looked(snap))
+    assert !shows(screen_at(s, 80, 24), "Nothing needs you right now")
+}
+
+test "the header counts each state that occurs" {
+    let head = screen_at(started(usual()), 80, 24)
+    assert shows(head, "◆ 1 needs you") && shows(head, " 1 working") && shows(head, "○ 1 resting")
+}

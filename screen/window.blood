@@ -1,0 +1,86 @@
+/// PURPOSE  Choose which rows of a long list are visible, and say what is out of sight.
+/// WHY      Pure arithmetic, so it is tested without drawing anything.
+/// RULES    The selected rows are always inside. When the list is scrolled, the first row names
+///          the group you are in and how much is above; the last row says how much is below.
+/// EFFECTS  none
+namespace lookout.screen
+
+/// The first and last selected row, or `None` when nothing is selected.
+priv fn selected_span(lines: Vec<Line>) -> Option<(u64, u64)> {
+    let found: Option<(u64, u64)> = .None
+    for i in 0..lines.len() {
+        if lines[i].mark is .Selected {
+            let start = if found is .Some(so_far) { so_far.0 } else { i }
+            found = .Some((start, i))
+        }
+    }
+    found
+}
+
+/// First row to show in a plain scrolling area: the top, unless that would hide the selection.
+priv fn first_visible(lines: Vec<Line>, height: u64) -> u64 {
+    let .Some((start, end)) = selected_span(lines) else { return 0 }
+    if end < height { return 0 }
+    // One spare row below shows that the list goes on.
+    std.num.min(std.num.min(end + 2 - height, start), lines.len() - height)
+}
+
+/// How many sessions have their first row between `from` and `to`.
+priv fn sessions_between(lines: Vec<Line>, from: u64, to: u64) -> u64 {
+    let n = 0u64
+    let last = 0u64
+    for i in 0..to {
+        if lines[i].tap is .Session { pid } {
+            if pid != last && i >= from { n += 1 }
+            last = pid
+        }
+    }
+    n
+}
+
+priv fn more_words(arrow: str, n: u64, where: str) -> str { if n == 0 { "$arrow more $where" } else { "$arrow $n more $where" } }
+
+/// The heading of the group that row `at` belongs to; empty when `at` starts a new group.
+priv fn group_at(lines: Vec<Line>, at: u64) -> Vec<Span> {
+    if lines[at].mark is .Heading { return [] }
+    let i = at
+    while i > 0 {
+        i -= 1
+        if lines[i].mark is .Heading { return clip(lines[i].spans, columns_of(lines[i].spans[0].text)) }
+    }
+    []
+}
+
+/// The next row at or after `from` that begins a card or a group, so the top of the window never
+/// shows the lower half of a card. Stays at `from` rather than pass `limit`, the selected row.
+priv fn next_beginning(lines: Vec<Line>, from: u64, limit: u64) -> u64 {
+    for i in from..limit + 1 {
+        if lines[i].mark is .Heading { return i }
+        if i > 0 && !lines[i].spans.is_empty() && (lines[i - 1].spans.is_empty() || lines[i - 1].mark is .Heading) { return i }
+    }
+    from
+}
+
+/// At most `height` rows of `lines`, ready to paint.
+priv fn windowed(lines: Vec<Line>, width: u64, height: u64) -> Vec<Line> {
+    let n = lines.len()
+    if n <= height || height < 3 { return lines[0..std.num.min(n, height)].to_vec() }
+    let (start, end) = selected_span(lines) ?? (0, 0)
+    // Two rows are given up: one for what is above, one for what is below.
+    let earliest = if end + 1 < height { 0 } else { std.num.min(std.num.min(end + 3 - height, start), n + 1 - height) }
+    let first = next_beginning(lines, earliest, start)
+    let out: Vec<Line> = []
+    if first > 0 {
+        let above: Vec<Span> = [span(more_words("↑", sessions_between(lines, 0, first), "above"), faint_ink())]
+        out.push(line(spread(group_at(lines, first), above, width)))
+    }
+    let room = height - out.len()
+    let all_fit = n - first <= room
+    let stop = if all_fit { n } else { first + room - 1 }
+    for i in first..stop { out.push(lines[i].clone()) }
+    if !all_fit {
+        let below: Vec<Span> = [span(more_words("↓", sessions_between(lines, stop, n), "below"), faint_ink())]
+        out.push(line(spread([], below, width)))
+    }
+    out
+}

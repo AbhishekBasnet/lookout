@@ -1,0 +1,109 @@
+/// PURPOSE  Count each message and tool call once in a session, over its own log and all its
+///          helpers' logs.
+/// WHY      A helper can start with a copy of messages from another log (a fork does), and each
+///          log is counted by itself.
+/// RULES    A message in the main log belongs to the main session. One found only in helpers
+///          belongs to the first of them by path, so the figures don't move between looks.
+///          Calls go by the same rule. A log holding copies is read again without them, so
+///          that its calls, files and activity are those a first read would give.
+/// EFFECTS  std.sys.Fs (read only), only to read a log with copies again
+namespace lookout.reader
+
+/// What a session's helpers must give up, worked out again only when one of its logs gained ids.
+priv struct Shared {
+    stamp: Vec<u64>,
+    less: std.Map<str, lookout.model.Spend>,
+}
+
+priv fn rev_of(path: str, mem: Memory) -> u64 {
+    let .Some(seen) = mem.counted.get_view(path) else { return 0 }
+    if seen.ids.len() == 0 && seen.acts.calls.len() == 0 { 0 } else { seen.rev }
+}
+
+/// `paths[i]` is the log of `helpers[i]`.
+priv fn count_once(main: str, paths: Vec<str>, mut helpers: Vec<lookout.model.Helper>, mut mem: Memory) needs { std.sys.Fs } {
+    if helpers.is_empty() { return }
+    let order = paths.clone()
+    order.sort()
+    let stamp = stamp_of(main, order, mem)
+    let found = mem.shared.take_or(main, Shared { stamp: [], less: std.Map.new<str, lookout.model.Spend>() })
+    if found.stamp != stamp {
+        drop_copies(main, order, paths, mut helpers, mut mem)
+        found = Shared { stamp: stamp_of(main, order, mem), less: find_shared(main, order, mem) }
+    }
+    for i in 0..helpers.len() {
+        if found.less.lookup(paths[i]) is .Some(part) { helpers[i].facts.spend = lookout.model.without(helpers[i].facts.spend, part) }
+    }
+    mem.shared.insert(main.clone(), found)
+}
+
+/// A rev stands for one state of one log, so equal stamps mean nothing has changed.
+priv fn stamp_of(main: str, order: Vec<str>, mem: Memory) -> Vec<u64> {
+    let stamp: Vec<u64> = [rev_of(main, mem)]
+    for path in order {
+        let rev = rev_of(path, mem)
+        if rev > 0 { stamp.push(rev) }
+    }
+    stamp
+}
+
+/// Reads again every log whose copied calls are not the ones it was last read without.
+priv fn drop_copies(main: str, order: Vec<str>, paths: Vec<str>, mut helpers: Vec<lookout.model.Helper>, mut mem: Memory) needs { std.sys.Fs } {
+    let taken = std.Set.new<str>()
+    if mem.counted.get_view(main) is .Some(seen) {
+        for id in seen.acts.calls.items_view() { let _ = taken.insert(id.clone()) }
+    }
+    for path in order {
+        let copies = std.Set.new<str>()
+        let same = true
+        if mem.counted.get_view(path) is .Some(seen) {
+            for id in seen.acts.calls.items_view() {
+                if !taken.insert(id.clone()) {
+                    same = same && seen.acts.skip.contains(id)
+                    let _ = copies.insert(id.clone())
+                }
+            }
+            same = same && seen.acts.skip.len() == copies.len()
+        }
+        if same { continue }
+        for i in 0..paths.len() {
+            if paths[i] != path { continue }
+            if read_without(path, helpers[i].job, move copies, mut mem) is .Some(f) { helpers[i].facts = f }
+            break
+        }
+    }
+}
+
+/// None if it can't be read now; what was known then stays.
+priv fn read_without(path: str, who: str, move copies: std.Set<str>, mut mem: Memory) -> Option<lookout.model.LogFacts> needs { std.sys.Fs } {
+    let f = lookout.model.LogFacts {}
+    let seen = no_ids()
+    seen.acts.skip = copies
+    try { catch_up(path, who, mut f, mut seen)? } catch { std.sys.IoError { .. } => { return .None } }
+    mem.revs += 1
+    seen.rev = mem.revs
+    seen.changed = false
+    mem.counted.insert(path.clone(), seen)
+    mem.logs.insert(path.clone(), f.clone())
+    .Some(f)
+}
+
+priv fn find_shared(main: str, order: Vec<str>, mem: Memory) -> std.Map<str, lookout.model.Spend> {
+    let out = std.Map.new<str, lookout.model.Spend>()
+    let taken = std.Set.new<str>()
+    let nothing = lookout.model.Spend {}
+    if mem.counted.get_view(main) is .Some(seen) {
+        for id in seen.ids.keys_view() { let _ = taken.insert(id.clone()) }
+    }
+    for path in order {
+        let .Some(seen) = mem.counted.get_view(path) else { continue }
+        let part = lookout.model.Spend {}
+        for id in seen.ids.keys_view() {
+            if !taken.insert(id.clone()) {
+                if seen.ids.lookup(id) is .Some(spend) { part = lookout.model.both(part, spend) }
+            }
+        }
+        if part != nothing { out.insert(path.clone(), part) }
+    }
+    out
+}

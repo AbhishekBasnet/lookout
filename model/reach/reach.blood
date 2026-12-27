@@ -1,0 +1,81 @@
+/// PURPOSE  Say which parts of the computer a tool call reaches, and whether it is risky.
+/// WHY      Lets a non-technical person see what an agent touches. Pure, so every rule is testable.
+/// RULES    Judged from what was asked for. The inside of a script file is not seen, so
+///          `Ordinary` never means safe. `why` and `kind` are our own words only.
+///          Temporary folders count as part of the project.
+/// EFFECTS  none
+/// WHERE THE RULES ARE  reach/run.blood lists which file judges which program.
+namespace lookout.model
+
+priv const SILENT: [str; 17] = [
+    "Agent", "Task", "SendMessage", "TodoWrite", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet", "TaskOutput",
+    "AskUserQuestion", "ExitPlanMode", "EnterPlanMode", "ToolSearch", "SubagentHandback", "TaskStop", "Skill", "ListAgents",
+]
+
+/// Whether a tool's `command` is a shell command.
+priv fn runs_shell(tool: str, input: ToolInput) -> bool {
+    tool == "Bash" || tool == "PowerShell" || tool == "Monitor" && !input.command.is_empty()
+}
+
+/// Both answers about one call, for a caller that wants both: the command is split once.
+pub struct Effects { pub reach: Reach, pub places: Vec<Place> }
+
+/// `folder` is where the call ran; paths inside it belong to the project.
+pub fn effects_of(tool: str, input: ToolInput, folder: str) -> Effects {
+    if !runs_shell(tool, input) {
+        return Effects { reach: tool_reach(tool, input, folder), places: places_of(tool, input, folder) }
+    }
+    let cmds = split_shell(input.command)
+    Effects { reach: shell_reach(cmds, folder), places: shell_places(cmds, folder) }
+}
+
+priv fn shell_reach(cmds: [Cmd], folder: str) -> Reach {
+    let f = Found {}
+    let sh = shell_in(folder)
+    judge_cmds(mut sh, cmds, mut f, 0)
+    if f.layers == 0 { f.touch(.Project) }
+    f.reach(sort_words(f.sort))
+}
+
+/// Every tool that isn't a shell: one path at most, judged by the tool's name.
+priv fn tool_reach(tool: str, input: ToolInput, folder: str) -> Reach {
+    let f = Found {}
+    if name_in(tool, SILENT) { return f.reach("") }
+    let named = if input.file_path.is_empty() { input.path.clone() } else { input.file_path.clone() }
+    let empty = named.is_empty()
+    let path = Word { text: named }
+    if tool == "Read" || tool == "NotebookRead" || tool == "Grep" || tool == "Glob" || tool == "LS" {
+        if empty { f.touch(.Project) } else { look_at(mut f, spot_of(shell_in(folder), path)) }
+    } else if tool == "Edit" || tool == "Write" || tool == "NotebookEdit" || tool == "MultiEdit" {
+        f.changes = true
+        if empty { f.touch(.Project) } else { write_to(mut f, spot_of(shell_in(folder), path), tool == "Write") }
+    } else if tool == "WebFetch" || tool == "WebSearch" {
+        f.touch(.Internet)
+    } else if tool.starts_with(BROWSER_PREFIX) {
+        f.touch(.Internet)
+        let short_name = std.text.replace(tool, BROWSER_PREFIX, "")
+        let looks = name_in(short_name, ["read_page", "get_page_text", "find", "tabs_context_mcp", "read_console_messages", "read_network_requests"])
+        f.changes = !(looks || short_name == "computer" && input.action == "screenshot")
+    } else if tool.starts_with("mcp__") {
+        connector(tool, mut f)
+    } else if tool == "Artifact" {
+        f.touch(.Internet)
+        f.changes = true
+    } else {
+        // A tool we don't know: where it reaches is not known.
+        f.changes = !(tool == "CronList" || tool == "Monitor")
+    }
+    f.reach("")
+}
+
+priv fn connector(tool: str, mut f: Found) {
+    f.touch(.Internet)
+    let parts = tool.split("__")
+    let verb = if parts.len() >= 3 { lower(parts[parts.len() - 1]) } else { "" }
+    let looks = false
+    for v in ["get", "list", "search", "read", "find", "query", "fetch", "describe"] { if verb.starts_with(v) { looks = true } }
+    f.changes = !looks
+    if looks { return }
+    if verb.contains("delete") || verb.contains("trash") { f.careful("Deletes something in a connected service") }
+    else if verb.starts_with("send") || verb.starts_with("reply") || verb.starts_with("forward") { f.careful("Sends a message to other people") }
+}

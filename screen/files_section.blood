@@ -1,0 +1,104 @@
+/// PURPOSE  "Files and folders": everything a session and its helpers looked at or changed.
+/// WHY      People ask what was touched. All of it is listed; the page scrolls.
+/// RULES    Changed and deleted stand out by glyph, word and brightness, never by a state's
+///          colour. Two agents writing one file is only "may": only the newest time is known.
+/// EFFECTS  none
+namespace lookout.screen
+
+/// Narrower than this there is no room to say who.
+priv const WHO_FROM: u64 = 50
+priv const MARK_WIDTH: u64 = 11
+
+priv fn area_words(a: Area) -> str {
+    match a { .Project => "In the project", .Home => "Elsewhere in your home folder", .System => "Elsewhere on the computer", .Unknown => "Other" }
+}
+
+priv fn counted(n: u64, word: str) -> str { if n == 1 { "1 $word" } else { "$n ${word}s" } }
+
+priv fn files_note(rows: Vec<Seen>) -> str {
+    let files = 0u64
+    let folders = 0u64
+    let changed = 0u64
+    let deleted = 0u64
+    for r in rows {
+        if r.is_folder { folders += 1 } else { files += 1 }
+        match r.touch { .Looked => {}, .Changed => { changed += 1 }, .Deleted => { deleted += 1 } }
+    }
+    let out = if files > 0 { counted(files, "file") } else { counted(folders, "folder") }
+    if changed > 0 { out.push(" · $changed changed") }
+    if deleted > 0 { out.push(" · $deleted deleted") }
+    out
+}
+
+/// A folder keeps its end, where the telling part is.
+priv fn shorten_start(text: str, width: u64) -> str {
+    if columns_of(text) <= width { return text.clone() }
+    ui.tokens.fit(text, width, ui.tokens.Cut.Left)
+}
+
+priv fn file_row(r: Seen, when: str, when_width: u64, width: u64) -> Line {
+    let (glyph, word, ink) = match r.touch {
+        .Looked => ("·", "looked", faint_ink()),
+        .Changed => ("■", "changed", text_ink()),
+        .Deleted => ("✕", "deleted", text_ink()),
+    }
+    let strongly = strength(r.touch) > 0
+    let mark = padded("$glyph $word", MARK_WIDTH)
+    let who_width = if width < WHO_FROM { 0 } else { std.num.clamp(width / 4, 12, 24) }
+    let taken = MARK_WIDTH + when_width + 1 + if who_width > 0 { who_width + 1 } else { 0 }
+    let room = width - std.num.min(width, taken)
+    let times = if r.times > 1 { " ×${r.times}" } else { "" }
+    let name = shorten_name(r.name, room - std.num.min(room, columns_of(times)))
+    let fill = room - std.num.min(room, columns_of(name) + columns_of(times))
+    let out: Vec<Span> = [
+        if strongly { strong(mark, ink) } else { span(mark, ink) },
+        if strongly { strong(name, text_ink()) } else { span(name, soft_ink()) },
+        span("$times${spaces(fill)} ", faint_ink()),
+    ]
+    if who_width > 0 { out.push(span("${padded(who_words(r.who), who_width)} ", if strongly { soft_ink() } else { faint_ink() })) }
+    out.push(span("${spaces(when_width - std.num.min(when_width, columns_of(when)))}$when", faint_ink()))
+    // Already fitted except in a tiny window, and clipping thousands of rows is slow.
+    line(if width < WHO_FROM { clip(out, width) } else { out })
+}
+
+priv fn files_section(s: State, x: lookout.model.Session, width: u64) -> Vec<Line> {
+    if !x.log_found { return [] }
+    let .Some(found) = s.files.get_view(x.pid) else { return [] }
+    if found.rows.is_empty() && found.older == 0 { return [] }
+    let out: Vec<Line> = [section("Files and folders", files_note(found.rows), width)]
+    let clashes = 0u64
+    for r in found.rows { if r.writers.len() > 1 && !r.is_folder { clashes += 1 } }
+    if clashes > 0 {
+        let what = if clashes == 1 { "1 file was" } else { "$clashes files were" }
+        append(mut out, wrapped("▲ $what changed by more than one agent. They may overwrite each other's work.", text_ink(), 0, width))
+    }
+    let now_ns = now_of(s)
+    let whens: Vec<str> = []
+    let when_width = 0u64
+    for r in found.rows {
+        let when = ago(lookout.model.seconds_between(r.at_ns, now_ns))
+        when_width = std.num.max(when_width, columns_of(when))
+        whens.push(when)
+    }
+    let area: Option<Area> = .None
+    let folder = ""
+    for i in 0..found.rows.len() {
+        let new_area = if area is .Some(a) { a != found.rows[i].area } else { true }
+        if new_area {
+            area = .Some(found.rows[i].area)
+            out.push(blank())
+            out.push(line([strong(area_words(found.rows[i].area), text_ink())]))
+        }
+        if new_area || folder != found.rows[i].folder {
+            folder = found.rows[i].folder.clone()
+            if !folder.is_empty() { out.push(one(shorten_start(folder, width), faint_ink())) }
+        }
+        out.push(file_row(found.rows[i], whens[i], when_width, width))
+        if found.rows[i].writers.len() > 1 && !found.rows[i].is_folder {
+            append(mut out, set_in("▲ Changed by ${std.text.join(found.rows[i].writers, " and ")}", text_ink(), MARK_WIDTH, 2, width))
+        }
+    }
+    if found.older > 0 { out.push(one("and ${found.older} older ones", faint_ink())) }
+    out.push(blank())
+    out
+}

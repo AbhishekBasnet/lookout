@@ -1,0 +1,78 @@
+namespace lookout.screen
+
+/// Every name, folder, job, file name and path carries "zz" so one search finds any leak.
+priv fn private_sessions() -> Vec<lookout.model.Session> {
+    let helpers: Vec<lookout.model.Helper> = [a_helper("h1", "zzjob one", .Working, "Reading zzfile.ts", false), a_helper("h2", "zzjob two", .Quiet, "Running a command: zzdesc", false)]
+    let first = a_session(1, "zzname", .Working, helpers)
+    first.facts.steps = [a_step("Changing zzsecret.md", 30, false)]
+    first.facts.tab_uses = [lookout.model.TabUse { call_id: "a", who: "The main session", tab: 1, start_ns: NOW_NS, end_ns: 0 }]
+    first.helpers[0].facts.tab_uses = [lookout.model.TabUse { call_id: "b", who: "zzjob one", tab: 1, start_ns: NOW_NS, end_ns: 0 }]
+    first.warnings = [
+        lookout.model.TabWarning { tab: 1, first: "zzjob one", second: "zzjob two", at_ns: NOW_NS, no_tab: false },
+        lookout.model.TabWarning { tab: 0, first: "zzjob two", second: "zzunknown", at_ns: NOW_NS, no_tab: true },
+    ]
+    let deed = a_deed("d", 60, "Shell commands", "Running a command: zzdesc", [.Project], true, .Dangerous, "deletes files")
+    first.facts.deeds = [deed.clone()]
+    first.facts.risky = [deed.clone()]
+    first.helpers[0].facts.deeds = [deed]
+    first.facts.visits = [a_visit("/home/zzuser/work/zzname/zzdir/zzsecret.md", .Changed, 30), a_visit("/etc/zzhosts", .Looked, 40)]
+    first.helpers[0].facts.visits = [a_visit("/home/zzuser/work/zzname/zzdir/zzsecret.md", .Deleted, 20)]
+    first.programs = [lookout.model.Program { pid: 9, name: "node zzserver.js", age_s: 500, memory_kb: 2048, ports: [3000] }]
+    let second = a_session(2, "zzother", .NeedsYou, [])
+    second.pane = ""
+    [first, second]
+}
+
+priv fn assert_no_leak(s: State) {
+    for (cols, rows) in [(70u16, 20u16), (80u16, 24u16), (160u16, 60u16)] { assert !shows(screen_at(s, cols, rows), "zz") }
+}
+
+test "hiding names leaves no name, folder, job or file name on any page" {
+    let s = State.new("%99")
+    let snap = a_snapshot(private_sessions())
+    snap.problem = "zzproblem"
+    snap.unread = ["/home/zzuser/zzfile.jsonl"]
+    update(mut s, .Looked(snap))
+    key(mut s, 'h')
+    for _ in 0..2 {
+        assert_no_leak(s)
+        key(mut s, terminal.KEY_ENTER)
+        assert_no_leak(s)
+        update(mut s, .Jumped("zznote about zzname"))
+        assert_no_leak(s)
+        update(mut s, .PickSession(1))
+        key(mut s, terminal.KEY_ENTER)
+        assert_no_leak(s)
+        update(mut s, .Jumped(""))
+        for id in ["h1", "h2"] {
+            update(mut s, .PickHelper(id.clone()))
+            assert_no_leak(s)
+        }
+        key(mut s, 'b')
+        assert_no_leak(s)
+        key(mut s, '?')
+        assert_no_leak(s)
+        update(mut s, .PickSession(2))
+        key(mut s, 'd')
+    }
+}
+
+test "names come back when hiding is switched off, and new looks stay hidden while on" {
+    let s = started(private_sessions())
+    key(mut s, 'h')
+    update(mut s, .Looked(a_snapshot(private_sessions())))
+    assert shows(screen_at(s, 100, 30), "Session 2")
+    assert_no_leak(s)
+    key(mut s, 'h')
+    assert shows(screen_at(s, 100, 30), "zzname")
+}
+
+test "hidden paths keep what was done to them, and a shared file stays one row" {
+    let s = started(private_sessions())
+    key(mut s, 'h')
+    update(mut s, .PickSession(1))
+    key(mut s, terminal.KEY_RIGHT)
+    let text = screen_at(s, 100, 200)
+    assert shows(text, "2 files · 1 deleted") && shows(text, "File 1") && shows(text, "changed by more than one agent")
+    assert shows(text, "A program") && shows(text, "localhost:3000") && shows(text, "Dangerous")
+}

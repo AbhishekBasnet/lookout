@@ -1,0 +1,75 @@
+/// PURPOSE  Rules for package managers and the project tools that test, build and publish.
+/// WHY      Installing runs other people's code; publishing can't be taken back.
+/// EFFECTS  none
+namespace lookout.model
+
+priv const SYSTEM_MANAGERS: [str; 11] = ["apt", "apt-get", "dnf", "yum", "pacman", "zypper", "apk", "snap", "flatpak", "brew", "rpm-ostree"]
+
+priv fn installs(mut f: Found) {
+    f.is_a(.Install)
+    f.touch(.Software)
+    f.touch(.Internet)
+    f.careful("Installs or changes software packages")
+}
+
+priv fn rehearsal(args: [Word]) -> bool {
+    any_of(args, ["--dry-run", "--assumeno", "--simulate"])
+}
+
+priv fn pip_rule(args: [Word], mut f: Found) {
+    if (has(args, "install") || has(args, "uninstall")) && !rehearsal(args) { installs(mut f) } else { f.touch(.Software); f.changes = false }
+}
+
+priv fn install_rule(run: Run, mut f: Found) -> bool {
+    let name: view str = run.name
+    let args: view [Word] = run.args.view_of()
+    if name == "pip" || name == "pip3" || name == "pipx" || name == "gem" { pip_rule(args, mut f); return true }
+    if !name_in(name, SYSTEM_MANAGERS) && name != "dpkg" && name != "rpm" { return false }
+    let verb = first(args)
+    let what = second(args)
+    let looks = name_in(verb, ["list", "search", "show", "info", "query", "repolist", "repoquery", "repoinfo", "check-update", "provides", "deplist", "policy", "depends", "rdepends"])
+        || verb == "history" && (what.is_empty() || what == "list" || what == "info") || rehearsal(args)
+        || short(args, 's') && (name == "apt" || name == "apt-get") || short(args, 'Q')
+        || short(args, 'l') && (name == "dpkg" || name == "rpm") || short(args, 'q') && name == "rpm"
+    f.touch(.Software)
+    if looks {
+        f.changes = false
+    } else {
+        installs(mut f)
+        if name != "brew" && name != "flatpak" { f.touch(.System) }
+    }
+    true
+}
+
+/// npm, cargo, go, blood and friends: the verb says which kind of thing this is.
+priv fn project_tool(run: Run, mut f: Found) -> bool {
+    let name: view str = run.name
+    let args: view [Word] = run.args.view_of()
+    let verb = first(args)
+    if name == "npx" || name == "bunx" || name == "uvx" {
+        f.touch(.Project)
+        if name_in(verb, TESTERS) { f.is_a(.Tests) } else if name_in(verb, BUILDERS) { f.is_a(.Build) }
+        if has(args, "-y") || has(args, "--yes") { f.touch(.Internet); f.careful("Downloads a tool and runs it") }
+        return true
+    }
+    if !name_in(name, ["npm", "pnpm", "yarn", "bun", "cargo", "go", "blood"]) { return false }
+    f.touch(.Project)
+    if verb == "run" || verb == "run-script" { verb = second(args) }
+    let adds = name_in(verb, ["install", "i", "add", "ci", "remove", "uninstall", "update", "upgrade", "get"])
+        || name == "blood" && verb == "pkg" && second(args) == "add" || name == "yarn" && verb.is_empty()
+    if adds {
+        installs(mut f)
+        if any_of(args, ["-g", "--global"]) || verb == "install" && (name == "cargo" || name == "go") { f.touch(.System) }
+    } else if verb == "publish" {
+        f.touch(.Internet)
+        f.sends = true
+        f.careful("Publishes something for others to see")
+    } else if verb.starts_with("test") {
+        f.is_a(.Tests)
+    } else if name_in(verb, ["build", "check", "lint", "compile", "clippy", "vet", "typecheck", "bench"]) {
+        f.is_a(.Build)
+    } else if name_in(verb, ["map", "show", "guide", "list", "ls", "view", "outdated", "version", "tree", "metadata"]) {
+        f.changes = false
+    }
+    true
+}

@@ -1,0 +1,163 @@
+namespace lookout.screen
+
+test "going deeper and back retraces every step" {
+    let s = started(usual())
+    key(mut s, 'j')
+    key(mut s, terminal.KEY_RIGHT)
+    assert s.page is .Session { pid: 1 }
+    key(mut s, 'j')
+    key(mut s, 'j')
+    key(mut s, terminal.KEY_RIGHT)
+    assert s.page is .Helper { pid: 1, id: _ }
+    // Side trips, from one to the other, lead back to where they began.
+    key(mut s, '?')
+    key(mut s, 'b')
+    key(mut s, terminal.KEY_LEFT)
+    assert s.page is .Helper { pid: 1, id: _ }
+    key(mut s, terminal.KEY_ESCAPE)
+    assert s.page is .Session { pid: 1 } && s.cursor is .Helper { pid: 1, id } && id == "h2"
+    key(mut s, terminal.KEY_ESCAPE)
+    assert s.page is .Sessions && s.cursor is .Session { pid: 1 }
+    key(mut s, terminal.KEY_ESCAPE)
+    assert s.page is .Sessions
+}
+
+test "I opens and closes the page, and B and ? close themselves" {
+    let s = started(usual())
+    key(mut s, 'i')
+    assert s.page is .Session { pid: 2 }
+    key(mut s, 'b')
+    key(mut s, 'b')
+    assert s.page is .Session { pid: 2 }
+    key(mut s, 'I')
+    assert s.page is .Sessions
+}
+
+test "N on a session's page opens the next one that needs you, and Esc then leads to the list" {
+    let sessions = usual()
+    sessions[2].state = .NeedsYou
+    sessions[2].state_age_s = 10
+    let s = started(sessions)
+    key(mut s, 'j')
+    key(mut s, 'j')
+    key(mut s, terminal.KEY_RIGHT)
+    assert s.page is .Session { pid: 1 }
+    key(mut s, 'n')
+    assert s.page is .Session { pid: 2 } && s.cursor is .Session { pid: 2 }
+    key(mut s, 'n')
+    assert s.page is .Session { pid: 3 }
+    key(mut s, terminal.KEY_ESCAPE)
+    assert s.page is .Sessions && s.cursor is .Session { pid: 3 }
+}
+
+test "a session that ends while open says so, and Enter goes nowhere" {
+    for deeper in [false, true] {
+        let s = started(usual())
+        key(mut s, 'j')
+        key(mut s, terminal.KEY_RIGHT)
+        if deeper { update(mut s, .PickHelper("h1")) }
+        update(mut s, .Looked(a_snapshot([a_session(2, "Shop", .NeedsYou, []), a_session(3, "Blog", .Resting, [])])))
+        assert s.page is .Closed && shows(screen_at(s, 80, 24), "This session has closed.")
+        key(mut s, terminal.KEY_ENTER)
+        assert take_order(mut s) is .None
+        key(mut s, terminal.KEY_ESCAPE)
+        assert s.page is .Sessions && s.cursor is .Session { pid: _ }
+    }
+}
+
+test "a new program with the same number is not the session that was open" {
+    let s = started(usual())
+    key(mut s, terminal.KEY_RIGHT)
+    let next = usual()
+    next[1].proc_start = "2"
+    update(mut s, .Looked(a_snapshot(next)))
+    assert s.page is .Closed
+}
+
+test "a session that ends during a side trip is not gone back to" {
+    let s = started(usual())
+    key(mut s, terminal.KEY_RIGHT)
+    key(mut s, '?')
+    update(mut s, .Looked(a_snapshot([a_session(3, "Blog", .Resting, [])])))
+    assert s.page is .Help
+    key(mut s, terminal.KEY_ESCAPE)
+    assert s.page is .Sessions
+}
+
+test "when sessions couldn't be read, a missing one is not called closed" {
+    let s = started(usual())
+    key(mut s, terminal.KEY_RIGHT)
+    let snap = a_snapshot([])
+    snap.problem = "I can't find Claude's session list."
+    update(mut s, .Looked(snap))
+    let text = screen_at(s, 80, 24)
+    assert shows(text, "I can't see this session any more.") && !shows(text, "has closed")
+}
+
+test "the page stays on its session when the order changes or its name does" {
+    let s = started(usual())
+    key(mut s, 'j')
+    key(mut s, terminal.KEY_RIGHT)
+    let next = usual()
+    next[0].state = .Resting
+    next[0].id = "after-clear"
+    next[0].name = "Orchard"
+    update(mut s, .Looked(a_snapshot(next)))
+    assert s.page is .Session { pid: 1 } && shows(screen_at(s, 80, 24), "╭─ Orchard")
+}
+
+test "a helper that goes leads back to its session's page" {
+    let s = started(usual())
+    key(mut s, 'j')
+    key(mut s, terminal.KEY_RIGHT)
+    key(mut s, 'j')
+    key(mut s, terminal.KEY_RIGHT)
+    let next = usual()
+    next[0].helpers = []
+    update(mut s, .Looked(a_snapshot(next)))
+    assert s.page is .Session { pid: 1 } && shows(screen_at(s, 80, 24), "That helper is no longer listed.")
+}
+
+/// Clicks the first row or hint showing `part`, on it.
+priv fn click_on(mut s: State, part: str, below: u64) {
+    let app = tui.TestApp.new<lookout.model.Msg>(100, 30)
+    app.draw { mut v => draw(s, mut v) }
+    for i in below..30u64 {
+        let row = app.row(i)
+        if !shows(row, part) { continue }
+        let at = std.text.find(row, part) ?? 0
+        let before: str = row[0..at].clone()
+        if app.click((columns_of(before) + 1).to_u16(), i.to_u16()) is .Some(n) { update(mut s, app.rt.view.msgs[n].clone()) }
+        return
+    }
+}
+
+test "a second click opens the page, and helpers, hints and the needs-you bar can be clicked" {
+    let s = started(usual())
+    click_on(mut s, " Garden ", 2)
+    assert s.page is .Sessions && s.cursor is .Session { pid: 1 }
+    // Lower down than the summary panel's title.
+    click_on(mut s, " Garden ", 6)
+    assert s.page is .Session { pid: 1 }
+    click_on(mut s, "Find slow pages", 2)
+    assert s.page is .Helper { pid: 1, id: _ }
+    click_on(mut s, "Esc", 29)
+    assert s.page is .Session { pid: 1 }
+    click_on(mut s, "Show me", 0)
+    assert s.page is .Session { pid: 2 }
+    click_on(mut s, "Go to session", 2)
+    assert take_order(mut s) is .Some(.Jump { pid: 2 })
+    update(mut s, .Jumped(""))
+    click_on(mut s, "Sessions", 0)
+    click_on(mut s, "See more", 2)
+    assert s.page is .Session { pid: 2 }
+}
+
+test "the wheel scrolls a session's page and leaves the picked helper alone" {
+    let x = usual()[0].clone()
+    for i in 0..30i64 { x.facts.steps.push(a_step("Step $i", 30, true)) }
+    let s = started([x])
+    key(mut s, terminal.KEY_RIGHT)
+    on_key(mut s, terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, col: 5, row: 5, button: 0, mods: 0 })
+    assert s.scroll == 2 && s.cursor is .Session { pid: 1 }
+}

@@ -1,0 +1,178 @@
+namespace lookout.screen
+
+priv const SIZES: [(u16, u16); 3] = [(80, 24), (100, 30), (160, 50)]
+
+priv fn checks_with(worst: lookout.model.Proof) -> Vec<lookout.model.Check> {
+    [
+        lookout.model.Check { what: "Which sessions are open", proof: .Works },
+        lookout.model.Check { what: "Requests for your OK", proof: .NotSeen },
+        lookout.model.Check { what: "Tokens used", proof: worst },
+    ]
+}
+
+priv fn a_report(standing: lookout.model.Standing, installed: str, worst: lookout.model.Proof) -> lookout.model.VersionReport {
+    lookout.model.VersionReport {
+        installed: installed.clone(), standing, checks: checks_with(worst),
+        notes: lookout.model.Notes { found: true, total: 14, lines: ["Changed how transcripts record token use", "Renamed a field in session files"] },
+    }
+}
+
+priv fn told(move sessions: Vec<lookout.model.Session>, move report: lookout.model.VersionReport) -> State {
+    let s = started(sessions)
+    update(mut s, .Versions { report })
+    s
+}
+
+priv fn calm() -> Vec<lookout.model.Session> { [a_session(1, "Garden", .Working, []), a_session(3, "Blog", .Resting, [])] }
+
+priv fn second_row(s: State, cols: u16, rows: u16) -> str {
+    let app = tui.TestApp.new<lookout.model.Msg>(cols, rows)
+    app.draw { mut v => draw(s, mut v) }
+    app.row(1)
+}
+
+priv fn whole_help(s: State, width: u64) -> str {
+    let out = ""
+    for l in version_section(s, width) {
+        for x in l.spans { out.push(x.text) }
+        out.push("\n")
+    }
+    out
+}
+
+test "a fitting or unknown version warns nowhere" {
+    let standings: Vec<lookout.model.Standing> = [.NotKnown, .Tested, .OneBefore]
+    for standing in standings {
+        let s = told(calm(), a_report(standing, "2.1.358", .Broken))
+        assert version_warning(s).is_empty()
+        for (cols, rows) in SIZES { assert !shows(second_row(s, cols, rows), "Claude Code") }
+        let help = whole_help(s, 76)
+        assert shows(help, "2.1.358 and 2.1.357") && !shows(help, "Checked by itself") && !shows(help, "What changed")
+        assert shows(help, "This fits") == !(standing is .NotKnown)
+    }
+    assert shows(whole_help(started(calm()), 76), "not known")
+}
+
+test "the warning sits beside the all-clear and keeps the number at every size" {
+    let cases = [
+        (lookout.model.Standing.Newer, lookout.model.Proof.Broken, "▲ Claude Code 2.1.360", "some things here may be wrong"),
+        (lookout.model.Standing.Newer, lookout.model.Proof.NotSeen, "△ Claude Code 2.1.360", "newer than Lookout was tested with"),
+        (lookout.model.Standing.Newer, lookout.model.Proof.Works, "△ Claude Code 2.1.360", "newer than Lookout was tested with"),
+        (lookout.model.Standing.Older, lookout.model.Proof.Works, "△ Claude Code 2.1.360", "older than Lookout supports"),
+    ]
+    for (standing, worst, start, long) in cases {
+        let s = told(calm(), a_report(standing, "2.1.360", worst))
+        for (cols, rows) in SIZES {
+            let row = second_row(s, cols, rows)
+            assert shows(row, "✓ Nothing needs you right now") && shows(row, start) && shows(row, "· ? Help")
+            assert !shows(row, "…")
+            if cols >= 160 { assert shows(row, long) }
+        }
+    }
+}
+
+test "the warning stands alone when not every state is known" {
+    let s = told([a_session(1, "Garden", .Unknown, [])], a_report(.Newer, "2.1.360", .Works))
+    let row = second_row(s, 100, 30)
+    assert shows(row, "newer than Lookout was tested with") && !shows(row, "Nothing needs you")
+}
+
+test "a session waiting for you keeps the whole second row" {
+    let s = told(usual(), a_report(.Newer, "2.1.360", .Broken))
+    for (cols, rows) in SIZES {
+        let row = second_row(s, cols, rows)
+        assert shows(row, "Needs you: Shop") && !shows(row, "Claude Code")
+    }
+    key(mut s, '?')
+    assert shows(screen_at(s, 80, 24), "2.1.360")
+}
+
+test "clicking the warning opens Help" {
+    let s = told(calm(), a_report(.Newer, "2.1.360", .Broken))
+    let app = tui.TestApp.new<lookout.model.Msg>(80, 24)
+    app.draw { mut v => draw(s, mut v) }
+    let at = app.row(1).find("Claude Code")?
+    // Every character before it is one column wide.
+    let before: str = app.row(1)[0..at].clone()
+    if app.click(columns_of(before).to_u16() + 1, 1u16) is .Some(m) { update(mut s, app.rt.view.msgs[m].clone()) }
+    assert s.page is .Help
+}
+
+test "help shows each check with glyph and word, the notes and what to do" {
+    let s = told(calm(), a_report(.Newer, "2.1.360", .Broken))
+    let help = whole_help(s, 76)
+    for part in ["Claude Code version", "Lookout only reads", "Checked by itself", "open sessions only", "✓ works", "· not seen yet", "▲ may be wrong", "Tokens used", "14 changes. These may touch", "Claude Code's own words", "• Renamed a field", "a newer Lookout may be needed"] {
+        assert shows(help, part)
+    }
+    assert !shows(help, "safe") && !shows(help, "everything")
+    let older = told(calm(), lookout.model.VersionReport { installed: "2.1.340", standing: .Older, checks: checks_with(.Works) })
+    let text = whole_help(older, 76)
+    assert shows(text, "Updating Claude Code helps.") && !shows(text, "What changed")
+}
+
+test "the notes are counted in the singular and plural" {
+    let cases: Vec<(lookout.model.Notes, str)> = [
+        (lookout.model.Notes { found: true, total: 1, lines: ["One"] }, "1 change. This one may touch"),
+        (lookout.model.Notes { found: true, total: 1 }, "1 change. It doesn't seem to touch"),
+        (lookout.model.Notes { found: true, total: 9 }, "9 changes. None seems to touch"),
+        (lookout.model.Notes {}, "aren't on this computer yet"),
+    ]
+    for (notes, said) in cases {
+        let report = lookout.model.VersionReport { installed: "2.1.360", standing: .Newer, notes: notes.clone() }
+        let help = whole_help(told(calm(), report), 100)
+        assert shows(help, said) && !shows(help, "Checked by itself")
+    }
+}
+
+test "the whole of the version section and the rest of help can be scrolled to" {
+    for (cols, rows) in SIZES {
+        let s = told(usual(), a_report(.Newer, "2.1.360", .Broken))
+        key(mut s, '?')
+        let seen = ""
+        for _ in 0..120 {
+            prepare(mut s, cols.to_u64(), rows.to_u64())
+            seen.push(screen_at(s, cols, rows))
+            key(mut s, terminal.KEY_DOWN)
+        }
+        for part in ["Claude Code version", "Tested", "▲ may be wrong", "Renamed a field", "newer Lookout", "What the symbols mean", "anything for you."] {
+            assert shows(seen, part)
+        }
+    }
+}
+
+test "a report that arrives while Help is open shows at once, and H leaves it" {
+    let s = started(calm())
+    key(mut s, '?')
+    prepare(mut s, 80, 24)
+    assert !shows(screen_at(s, 80, 24), "2.1.360")
+    update(mut s, .Versions { report: a_report(.Newer, "2.1.360", .Broken) })
+    prepare(mut s, 80, 24)
+    assert shows(screen_at(s, 80, 24), "2.1.360")
+    let before = whole_help(s, 76)
+    key(mut s, 'h')
+    assert whole_help(s, 76) == before
+}
+
+test "hostile or very long text in a report never reaches the terminal" {
+    let long = "2.1.360$NASTY"
+    for _ in 0..200 { long.push("é写") }
+    let report = lookout.model.VersionReport {
+        installed: long, standing: .Newer,
+        checks: [lookout.model.Check { what: NASTY.clone(), proof: .Broken }],
+        notes: lookout.model.Notes { found: true, total: 3, lines: [NASTY.clone(), "$NASTY$NASTY"] },
+    }
+    let s = told(calm(), report)
+    assert_harmless(s)
+    key(mut s, '?')
+    for _ in 0..30 {
+        assert_harmless(s)
+        key(mut s, terminal.KEY_DOWN)
+    }
+}
+
+test "help says so when nothing could be checked" {
+    let report = a_report(.Newer, "2.1.360", .NotSeen)
+    assert !std.text.contains(whole_help(told(calm(), report.clone()), 200), "Nothing could be checked yet")
+    for i in 0..report.checks.len() { report.checks[i].proof = .NotSeen }
+    assert std.text.contains(whole_help(told(calm(), report), 200), "Nothing could be checked yet")
+}

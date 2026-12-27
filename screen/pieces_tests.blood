@@ -1,0 +1,72 @@
+namespace lookout.screen
+
+priv fn text_of(l: Line) -> str {
+    let out = ""
+    for s in l.spans { out.push(s.text) }
+    out
+}
+
+test "a section fills its width and keeps its note" {
+    assert text_of(section("Helpers", "1 working", 24)) == "Helpers ────── 1 working"
+    assert text_of(section("Keys", "", 8)) == "Keys ───"
+}
+
+test "values line up and a long label keeps its distance" {
+    assert text_of(fact("Folder", "~/shop", 40)) == "Folder      ~/shop"
+    assert text_of(fact("A very long label", "x", 40)) == "A very long label  x"
+}
+
+test "a panel shows title, note and foot in an unbroken frame" {
+    let p = Panel { title: "Shop", note: badge_spans(session_badge(.NeedsYou, 0)), foot: "~/shop", focus: .Elsewhere }
+    assert text_of(line(panel_top(p, 34))) == "╭─ Shop ─────────── ◆ Needs you ─╮"
+    assert text_of(line(panel_bottom(p, 20, false))) == "╰───────── ~/shop ─╯"
+}
+
+test "a narrow panel drops the note before the title" {
+    let p = Panel { title: "Online shop", note: badge_spans(session_badge(.NeedsYou, 0)), foot: "", focus: .Here }
+    assert text_of(line(panel_top(p, 20))) == "╭─ Online shop ────╮"
+}
+
+test "a countdown shows what is left as a length and in words" {
+    let c = Countdown { label: "Warm", words: "5 min left", left: 500, level: .Plenty }
+    assert text_of(countdown(c, 34)) == "Warm        ━━━━━─────  5 min left"
+    c.left = 1
+    assert text_of(countdown(c, 34)) == "Warm        ╸─────────  5 min left"
+    c.left = 99999
+    assert text_of(countdown(c, 34)) == "Warm        ━━━━━━━━━━  5 min left"
+}
+
+test "a countdown that is over is empty, an unknown one is dotted, a narrow one is words" {
+    assert shows(text_of(countdown(Countdown { label: "Warm", words: "cold", left: 900, level: .Over }, 30)), "────────────  cold")
+    assert shows(text_of(countdown(Countdown { label: "Warm", words: "not known", left: 0, level: .Unknown }, 30)), "┄┄┄")
+    assert text_of(countdown(Countdown { label: "Warm", words: "5 min left", left: 500, level: .RunningOut }, 24)) == "Warm        5 min left"
+}
+
+test "a timeline lines its times up and marks the newest" {
+    let rows = timeline([Moment { when: "20 sec ago", glyph: "◐", said: "Testing", note: "still running", ink: working_ink() }, moment("2 min ago", "Changing a.ts"), moment("5 min ago", "Reading b.md")], 36)
+    assert text_of(rows[0]) == "20 sec ago ◐ Testing   still running"
+    assert text_of(rows[1]) == " 2 min ago ├ Changing a.ts"
+    assert text_of(rows[2]) == " 5 min ago └ Reading b.md"
+    assert text_of(timeline([moment("now", "Reading")], 30)[0]) == "now ─ Reading"
+}
+
+test "a small count is visibly more than nothing, and the busiest fills the height" {
+    let bars = sparkline([0, 1, 100], 100)
+    assert bars[0].text == "▁" && bars[1].text == "▂" && bars[2].text == "█"
+    let chart = activity_chart([0, 1, 100], 9, 2)
+    assert text_of(chart[0]) == "      ██ " && text_of(chart[1]) == "▁▁ ▂▂ ██ "
+}
+
+/// A page may ask for any width while the window is being resized.
+test "no piece traps or overflows at any width" {
+    let c = Countdown { label: "Warm", words: "41 min left", left: 683, level: .Plenty }
+    let p = Panel { title: "写真 of the shop", note: badge_spans(session_badge(.Working, 1)), foot: "~/写真", focus: .Here }
+    let when = Moment { when: "20 sec ago", glyph: "◐", said: "Reading 長い名前.ts", note: "still running", ink: working_ink() }
+    for w in 0..90u64 {
+        let rows: Vec<Line> = [section("写真 Helpers", "1 working", w), fact("Folder", "~/写真", w), countdown(c, w), line(panel_top(p, w)), line(panel_bottom(p, w, w % 2 == 0))]
+        append(mut rows, timeline([when.clone(), moment("now", "x")], w))
+        append(mut rows, activity_chart([1, 2, 3, 0, 5], w, 3))
+        for r in rows { assert spans_width(r.spans) <= w }
+        assert w < 8 || (spans_width(panel_top(p, w)) == w && spans_width(panel_bottom(p, w, w % 2 == 0)) == w)
+    }
+}

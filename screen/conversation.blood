@@ -1,0 +1,77 @@
+/// PURPOSE  The parts of the session page about the conversation: what the person asked, what
+///          Claude answered, the cache, the size, and what it runs with.
+/// WHY      People come back to a session having forgotten what it was about.
+/// RULES    The only place conversation text is drawn, and only these excerpts. Pages other
+///          than the session page must not call it.
+/// EFFECTS  none
+namespace lookout.screen
+
+/// Rows given to each text. A reminder is enough here; the session has all of it.
+@derive(Copy)
+priv struct Caps { asked: u64, reply: u64, question: u64 }
+
+priv fn caps_for(rows: u64) -> Caps { if rows >= TALL_PANE { Caps { asked: 6, reply: 8, question: 5 } } else { Caps { asked: 2, reply: 3, question: 3 } } }
+
+/// An older reply answered the request before this one, so showing it would mislead.
+priv fn has_reply(t: lookout.model.Talk) -> bool { t.reply_ns > 0 && t.reply_ns >= t.asked_ns }
+
+priv fn asks_something(x: lookout.model.Session) -> bool { x.state is .Resting && has_reply(x.facts.talk) && !x.facts.talk.question.is_empty() }
+
+/// `wrapped`, ending in "…" when there is more than `most` rows of it.
+priv fn wrapped_up_to(text: str, ink: tui.Color, most: u64, width: u64) -> Vec<Line> {
+    let rows = wrapped(text, ink, 0, width)
+    if rows.len() <= most || most == 0 { return rows }
+    let out = rows[0..most].to_vec()
+    let last = shorten(out[most - 1].spans[1].text.trim_end(), width - 1)
+    out[most - 1].spans[1].text = if last.ends_with("…") { last } else { "$last…" }
+    out
+}
+
+priv fn talk_lines(x: lookout.model.Session, now_ns: i64, rows: u64, alerted: bool, width: u64) -> Vec<Line> {
+    let t = x.facts.talk.clone()
+    let caps = caps_for(rows)
+    if alerted && rows < TALL_PANE { caps.asked = 1 }
+    let out: Vec<Line> = []
+    if t.asked_ns > 0 {
+        out.push(section("You asked", ago(lookout.model.seconds_between(t.asked_ns, now_ns)), width))
+        append(mut out, if t.asked.is_empty() { [one("No text, perhaps a picture.", faint_ink())] } else { wrapped_up_to(t.asked, text_ink(), caps.asked, width) })
+        out.push(blank())
+    }
+    if has_reply(t) {
+        out.push(section("Claude's last reply", ago(lookout.model.seconds_between(t.reply_ns, now_ns)), width))
+        append(mut out, reply_lines(t, caps, width))
+        out.push(blank())
+    }
+    out
+}
+
+/// How it starts, then the question it ends with, which is what the person has to answer.
+priv fn reply_lines(t: lookout.model.Talk, caps: Caps, width: u64) -> Vec<Line> {
+    if t.reply.is_empty() && t.question.is_empty() { return [one("Only code. Go to the session to read it.", faint_ink())] }
+    if t.reply == t.question { return wrapped_up_to(t.question, text_ink(), caps.reply, width) }
+    let out = wrapped_up_to(t.reply, soft_ink(), caps.reply, width)
+    append(mut out, wrapped_up_to(t.question, text_ink(), caps.question, width))
+    out
+}
+
+priv fn memory_lines(x: lookout.model.Session, now_ns: i64, width: u64) -> Vec<Line> {
+    let out: Vec<Line> = [section("Conversation", if x.cache is .NotKnown | .NothingSaved { "" } else { "cache is an estimate" }, width), cache_line(x, width)]
+    append(mut out, keep_warm_rows(x, now_ns, width))
+    append(mut out, wrapped(cache_advice(x, now_ns), soft_ink(), LABEL_WIDTH, width))
+    let size = match x.size { .NotKnown => "", .Short => "Short", .Medium => "Medium", .Long => "Long" }
+    if !size.is_empty() { out.push(fact("Size", "$size, about ${(x.facts.context + 500) / 1000}k tokens", width)) }
+    out.push(blank())
+    out
+}
+
+/// Only with details on.
+priv fn setup_lines(s: State, x: lookout.model.Session, width: u64) -> Vec<Line> {
+    let setup = x.facts.setup.clone()
+    if !is_technical(s) || setup == (lookout.model.Setup {}) { return [] }
+    let out: Vec<Line> = [section("Details", "", width)]
+    for (label, value) in [("Model", setup.model), ("Effort", setup.effort), ("Branch", setup.branch), ("Program", if setup.version.is_empty() { "" } else { "Claude Code ${setup.version}" })] {
+        if !value.is_empty() { out.push(fact(label, value, width)) }
+    }
+    out.push(blank())
+    out
+}

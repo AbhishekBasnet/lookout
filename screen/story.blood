@@ -1,0 +1,53 @@
+/// PURPOSE  Turn a log's steps into moments for the timeline.
+/// WHY      What an unfinished step means depends on who it belongs to; that rule lives here.
+/// EFFECTS  none
+namespace lookout.screen
+
+/// What it means when the newest step has no result yet.
+///   Over      whoever did it is resting, finished or gone, so nothing is running
+///   Waiting   the user has not allowed it yet, so it has not run: "Wants to …"
+///   Going     it is running; `look` is the state of whoever does it
+priv enum Unfinished { Over, Waiting, Going { look: Badge } }
+
+priv fn unfinished_of_session(s: State, x: lookout.model.Session) -> Unfinished {
+    match x.state {
+        .NeedsYou => .Waiting,
+        .Working => .Going { look: session_badge(.Working, s.beat) },
+        .Resting => .Over,
+        .Unknown => .Over,
+    }
+}
+
+/// A helper of a session that waits for the user is probably what the question is about.
+priv fn unfinished_of_helper(s: State, h: lookout.model.Helper, owner: lookout.model.SessionState) -> Unfinished {
+    let going = Unfinished.Going { look: helper_badge(h.state, s.beat) }
+    match h.state {
+        .Working => if owner is .NeedsYou { .Waiting } else { going },
+        .Quiet => if owner is .NeedsYou { .Waiting } else { going },
+        .Finished => .Over,
+        .Stopped => .Over,
+        .Ended => .Over,
+    }
+}
+
+/// The newest `most` steps, newest first.
+priv fn moments_of(s: State, facts: lookout.model.LogFacts, unfinished: Unfinished, most: u64) -> Vec<Moment> {
+    let out: Vec<Moment> = []
+    let now_ns = now_of(s)
+    let n = facts.steps.len()
+    for i in 0..std.num.min(n, most) {
+        let step = facts.steps[n - 1 - i].clone()
+        let when = ago(lookout.model.seconds_between(step.at_ns, now_ns))
+        let said = lookout.model.step_words(step, is_technical(s))
+        out.push(if i == 0 && !step.done { newest(when, said, unfinished) } else { moment(when, said) })
+    }
+    out
+}
+
+priv fn newest(when: str, said: str, unfinished: Unfinished) -> Moment {
+    match unfinished {
+        .Over => moment(when, said),
+        .Waiting => Moment { when: when.clone(), glyph: session_badge(.NeedsYou, 0).glyph, said: wants_words(said), note: "", ink: needs_ink() },
+        .Going { look } => Moment { when: when.clone(), glyph: look.glyph.clone(), said: said.clone(), note: "still running", ink: look.ink },
+    }
+}

@@ -1,0 +1,58 @@
+/// PURPOSE  The browser page: tab warnings, then who used the browser lately.
+/// WHY      It is a page of its own.
+/// RULES    Say "may": a clash is never observed, only inferred. Always admit the limit.
+/// EFFECTS  none
+namespace lookout.screen
+
+priv const CHECK_PAGE: str = "Check the page before relying on the result."
+
+priv fn browser_panel() -> Panel { text_page("Browser") }
+
+priv fn warning_words(session: str, w: lookout.model.TabWarning) -> str {
+    if w.no_tab {
+        return "In $session, one helper opened a page without saying which tab while another was browsing (${w.first} and ${w.second}). $CHECK_PAGE"
+    }
+    let pair = if w.first == MAIN_SESSION || w.second == MAIN_SESSION { "The main session and a helper" } else { "Two helpers" }
+    "$pair in $session may be using the same tab: ${w.first} and ${w.second}. $CHECK_PAGE"
+}
+
+priv fn warning_lines(sessions: Vec<lookout.model.Session>, width: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for x in sessions {
+        for w in x.warnings {
+            let rows = wrapped(warning_words(x.name, w), text_ink(), 2, width)
+            if rows.len() > 0 { rows[0].spans[0] = strong("▲ ", trouble_ink()) }
+            append(mut out, move rows)
+            out.push(blank())
+        }
+    }
+    out
+}
+
+priv fn visit_lines(visits: Vec<TabVisit>, width: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for t in visits {
+        let who: Vec<Span> = [strong(shorten_name(t.session, width / 3), text_ink()), span("  ${t.who}", text_ink())]
+        out.push(line(spread(who, [span(ago(t.age_s), faint_ink())], width)))
+        out.push(one("  used tab ${t.tab}", faint_ink()))
+    }
+    out
+}
+
+priv fn browser_lines(s: State, width: u64) -> Vec<Line> {
+    let sessions = sessions_of(s)
+    let now_ns = now_of(s)
+    let out: Vec<Line> = [blank()]
+    append(mut out, unread_rows(s, width))
+    append(mut out, warning_lines(sessions, width))
+    let visits = recent_visits(sessions, now_ns)
+    if visits.is_empty() {
+        out.push(one("No recent browser activity seen.", text_ink()))
+    } else {
+        out.push(section("Used in the last 10 minutes", "newest first", width))
+        append(mut out, visit_lines(visits, width))
+    }
+    out.push(blank())
+    append(mut out, wrapped("Lookout can't see every browser problem.", faint_ink(), 0, width))
+    out
+}

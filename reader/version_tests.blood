@@ -1,0 +1,116 @@
+namespace lookout.reader
+
+priv fn running_version(version: str) -> lookout.model.Session {
+    let facts = lookout.model.LogFacts { setup: lookout.model.Setup { version: version.clone() } }
+    lookout.model.Session { pid: 1, proc_start: "1", id: "a", name: "n", folder: "f", state: .Resting, waiting_for: "", state_age_s: 0, pane: "", has_browser: false, log_found: true, facts, helpers: [], pulse: [], warnings: [] }
+}
+
+priv fn with_versions(versions: [str]) -> lookout.model.Snapshot {
+    let sessions: Vec<lookout.model.Session> = []
+    for v in versions { sessions.push(running_version(v)) }
+    lookout.model.Snapshot { taken_ns: 0, sessions, problem: "" }
+}
+
+priv fn fresh_report(home: str, versions: [str]) -> lookout.model.VersionReport needs { std.sys.Fs } {
+    version_report(home, with_versions(versions), lookout.model.VersionReport {})
+}
+
+priv fn install(home: str, target: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all("$home/.local/bin")?
+    let link = std.sys.command("ln")
+    std.sys.arg(mut link, "-s")
+    std.sys.arg(mut link, target)
+    std.sys.arg(mut link, "$home/.local/bin/claude")
+    let _ = std.sys.Process.run(link)?
+}
+
+priv fn write_notes(home: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$home/.claude/cache")?
+    std.sys.write_text("$home/.claude/cache/changelog.md", text)?
+}
+
+test "the link says which version is installed" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("lookout")?
+        let home = temp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        install(home, "/x/claude/versions/2.2.0")?
+        write_notes(home, "## 2.2.0\n- Changed the transcript\n")?
+        let report = fresh_report(home, [])
+        assert report.installed == "2.2.0"
+        assert report.standing is .Newer
+        assert report.checks.len() == 8
+        assert report.notes.found && report.notes.lines.len() == 1
+        // Not read again while the version is the same, found or not.
+        write_notes(home, "## 2.2.0\n- Changed tmux\n- Changed tmux\n")?
+        assert version_report(home, with_versions([]), report) == report
+    }
+}
+
+test "a tested version has no checks or notes" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("lookout")?
+        let home = temp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        install(home, "/x/claude/versions/2.1.358")?
+        let report = fresh_report(home, ["2.1.357", "2.1.358", "junk"])
+        assert report.installed == "2.1.358"
+        assert report.standing is .Tested
+        assert report.checks.len() == 0
+        assert report.notes == lookout.model.Notes {}
+    }
+}
+
+test "a session on an unsupported version is reported instead" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("lookout")?
+        let home = temp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        install(home, "/x/claude/versions/2.1.357")?
+        let report = fresh_report(home, ["2.1.300", "2.1.358", "2.1.355"])
+        assert report.installed == "2.1.355"
+        assert report.standing is .Older
+        // No release notes file: nothing found, and that is not an error.
+        assert report.notes == lookout.model.Notes {}
+        write_notes(home, "## 2.1.355\n- x\n")?
+        // Looked for once a minute, not every second.
+        let later = with_versions(["2.1.355"])
+        later.taken_ns = 30000000000
+        assert !version_report(home, later, report).notes.found
+    }
+}
+
+test "without a usable link the open sessions say it" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("lookout")?
+        let home = temp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        assert fresh_report(home, []).installed == ""
+        assert fresh_report(home, []).standing is .NotKnown
+        assert fresh_report(home, ["2.1.9", "2.1.10", ""]).installed == "2.1.10"
+        install(home, "/usr/bin/true")?
+        assert fresh_report(home, ["2.2.0"]).installed == "2.2.0"
+        assert fresh_report(home, []).installed == ""
+    }
+}
+
+test "notes that arrive after an update are found within a minute, then kept" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("lookout")?
+        let home = temp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        install(home, "/x/claude/versions/2.2.0")?
+        let snap = with_versions([])
+        let before = version_report(home, snap, lookout.model.VersionReport {})
+        assert !before.notes.found
+        write_notes(home, "## 2.2.0\n- Changed the transcript\n")?
+        snap.taken_ns = 30000000000
+        assert !version_report(home, snap, before).notes.found
+        snap.taken_ns = 61000000000
+        let after = version_report(home, snap, before)
+        assert after.notes.found
+        write_notes(home, "")?
+        snap.taken_ns = 121000000000
+        assert version_report(home, snap, after).notes.found
+    }
+}

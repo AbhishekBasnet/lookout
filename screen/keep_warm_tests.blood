@@ -1,0 +1,165 @@
+namespace lookout.screen
+
+/// Garden, a resting session that may be kept warm, at a cost of about $$0.04.
+priv fn warm_one(pid: u64, name: str) -> lookout.model.Session {
+    let x = a_session(pid, name, .Resting, [])
+    x.cache = .Warm(2520)
+    x.facts.saved = .Since { at_ns: 1, keep: .OneHour }
+    x.facts.context = 200000
+    x.facts.setup.model = "claude-opus-5-6"
+    x
+}
+
+priv fn two_warm() -> Vec<lookout.model.Session> { [warm_one(1, "Garden"), warm_one(2, "Shop")] }
+
+priv fn asks(s: State) -> bool { s.notice is .AskWarm { pid: _ } }
+
+test "the button and its cost show in the summary and on the session's page" {
+    let s = started(two_warm())
+    let wide = screen_at(s, 160, 50)
+    assert shows(wide, "[ W Keep warm ]  about $$0.04")
+    key(mut s, terminal.KEY_RIGHT)
+    for (cols, rows) in [(80u16, 24u16), (160u16, 50u16)] {
+        assert shows(screen_at(s, cols, rows), "[ W Keep warm ]  about $$0.04")
+    }
+}
+
+test "there is no button unless it may be offered" {
+    let busy = warm_one(1, "Garden")
+    busy.state = .Working
+    let paused = warm_one(1, "Garden")
+    paused.facts.limit_ends_ns = NOW_NS + 7800000000000
+    let waiting = warm_one(1, "Garden")
+    waiting.facts.awaited_helpers = 2
+    let cold = warm_one(1, "Garden")
+    cold.cache = .Cold(7200)
+    let loose = warm_one(1, "Garden")
+    loose.pane = ""
+    for x in [busy, paused, waiting, cold, loose] {
+        assert keep_warm_rows(x, NOW_NS, 60).is_empty()
+        let s = started([x.clone()])
+        assert !shows(screen_at(s, 160, 50), "Keep warm ]")
+    }
+}
+
+test "the cost is left out rather than cut, and said to be unknown when it is" {
+    let x = warm_one(1, "Garden")
+    assert text_of(keep_warm_rows(x, NOW_NS, 30)[0]).ends_with("[ W Keep warm ]")
+    for width in [12u64, 27, 30, 39, 76] { assert spans_width(keep_warm_rows(x, NOW_NS, width)[0].spans) <= width }
+    x.facts.context = 0
+    assert text_of(keep_warm_rows(x, NOW_NS, 76)[0]).ends_with("cost not known")
+    for s in keep_warm_rows(x, NOW_NS, 76)[0].spans { assert s.ink != needs_ink() && s.ink != working_ink() && s.ink != trouble_ink() }
+}
+
+test "the first press asks, the second orders once, and a third does nothing" {
+    let s = started(two_warm())
+    key(mut s, 'w')
+    assert take_order(mut s) is .None
+    assert shows(screen_at(s, 160, 50), "one short message to keep it warm? It uses about $$0.04.")
+    key(mut s, 'W')
+    assert take_order(mut s) is .Some(.KeepWarm { pid: 1 })
+    assert shows(screen_at(s, 80, 24), "Asking Claude in Garden to reply once…")
+    key(mut s, 'w')
+    update(mut s, .PressedKeepWarm)
+    assert take_order(mut s) is .None
+}
+
+test "a held w does nothing" {
+    let s = started(two_warm())
+    let held = terminal.Event.Key { code: 'w', mods: 0, kind: terminal.KEY_REPEAT }
+    on_key(mut s, held)
+    assert !asks(s)
+    key(mut s, 'w')
+    on_key(mut s, held)
+    assert take_order(mut s) is .None
+}
+
+test "a click works like w" {
+    let s = started(two_warm())
+    update(mut s, .PressedKeepWarm)
+    assert asks(s) && take_order(mut s) is .None
+    update(mut s, .PressedKeepWarm)
+    assert take_order(mut s) is .Some(.KeepWarm { pid: 1 })
+}
+
+test "nothing is asked or ordered in a window too small to read it" {
+    let s = started(two_warm())
+    key(mut s, 'w')
+    on_key(mut s, terminal.Event.Resize { cols: 20, rows: 5, width: 0, height: 0, inband: false })
+    key(mut s, 'w')
+    assert take_order(mut s) is .None
+}
+
+test "esc, another session or another page asks again" {
+    let s = started(two_warm())
+    key(mut s, 'w')
+    key(mut s, terminal.KEY_ESCAPE)
+    assert !asks(s)
+    key(mut s, 'w')
+    assert asks(s) && take_order(mut s) is .None
+    key(mut s, 'j')
+    key(mut s, 'w')
+    assert s.notice is .AskWarm { pid: 2 } && take_order(mut s) is .None
+    // The wheel keeps the sentence, so the other session is what saves it here.
+    on_key(mut s, terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_UP, button: 0, col: 1, row: 1, mods: 0 })
+    key(mut s, 'w')
+    assert s.notice is .AskWarm { pid: 1 } && take_order(mut s) is .None
+    for away in [terminal.KEY_RIGHT, '?', 'b'] {
+        key(mut s, away)
+        assert !asks(s)
+        key(mut s, terminal.KEY_ESCAPE)
+        key(mut s, 'w')
+        assert asks(s) && take_order(mut s) is .None
+    }
+}
+
+test "a session that starts working between the presses gets no message" {
+    let s = started(two_warm())
+    key(mut s, 'w')
+    let busy = two_warm()
+    busy[0].state = .Working
+    update(mut s, .Looked(a_snapshot(busy)))
+    key(mut s, 'w')
+    assert take_order(mut s) is .None
+    assert shows(screen_at(s, 80, 24), "Claude isn't resting in Garden")
+}
+
+test "after the answer it says so and w works again" {
+    let s = started(two_warm())
+    key(mut s, 'w')
+    key(mut s, 'w')
+    assert take_order(mut s) is .Some(_)
+    update(mut s, .KeptWarm(""))
+    assert shows(screen_at(s, 160, 50), "Sent one short message to Garden.")
+    key(mut s, 'w')
+    assert asks(s)
+    key(mut s, 'w')
+    assert take_order(mut s) is .Some(.KeepWarm { pid: 1 })
+}
+
+test "a refusal is shown, and with names hidden only whether it was sent" {
+    let s = started(two_warm())
+    update(mut s, .KeptWarm("There is something typed in that session already, so I sent nothing and left it as it is."))
+    assert shows(screen_at(s, 160, 50), "There is something typed")
+    key(mut s, 'h')
+    let hidden = screen_at(s, 160, 50)
+    assert shows(hidden, "I sent nothing to that session.") && !shows(hidden, "something typed")
+    update(mut s, .KeptWarm("The message may be half typed."))
+    assert shows(screen_at(s, 160, 50), "I couldn't tell whether it was sent.")
+}
+
+test "every reason fits at 80 columns with the keys still shown" {
+    for why in [lookout.model.WarmOffer.Paused, .HelpersBusy, .NotResting, .NotWarm, .NoPane] {
+        let s = started([warm_one(1, "A very long session name indeed")])
+        s.notice = .NoWarm { pid: 1, why }
+        let rows = notice_rows(s, 80)
+        let text = screen_at(s, 80, 24)
+        assert rows.len() >= 2 && shows(text, "Q Quit")
+        // Every wrapped row, so nothing is cut off the end.
+        for row in rows { assert shows(text, text_of(row)) }
+    }
+    let s = started(two_warm())
+    key(mut s, 'w')
+    let text = screen_at(s, 80, 24)
+    assert shows(text, "Esc to cancel.") && shows(text, "Q Quit")
+}

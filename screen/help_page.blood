@@ -1,0 +1,91 @@
+/// PURPOSE  Help in plain language.
+/// WHY      Text only, so it can be edited without reading any code.
+/// EFFECTS  none
+namespace lookout.screen
+
+priv fn help_panel() -> Panel { text_page("Help") }
+
+priv fn help_entry(left: str, ink: tui.Color, right: str, width: u64) -> Vec<Line> {
+    let rows = wrapped(right, text_ink(), 16, width)
+    if rows.len() > 0 { rows[0].spans[0] = strong("$left${spaces(16 - columns_of(left))}", ink) }
+    rows
+}
+
+priv fn cache_help(width: u64) -> Vec<Line> {
+    let out: Vec<Line> = [section("The cache", "an estimate", width)]
+    for said in [
+        "After each request, Claude's service keeps the conversation ready for a while, usually an hour. That is the cache.",
+        "Warm: it is still ready, so your next message uses less. Each message starts the time again.",
+        "Cold: the time is over. Nothing is lost. Claude re-reads the conversation, so your next message uses more. In a long conversation that is a lot more.",
+        "The times are worked out from Claude's files and can be wrong.",
+        "Keep warm sends one short message, which starts the time again. It uses a little each time, so it is only worth it for a conversation you will come back to soon. Lookout never does it by itself.",
+    ] { append(mut out, wrapped(said, text_ink(), 0, width)) }
+    out.push(blank())
+    out
+}
+
+priv fn reach_help(width: u64) -> Vec<Line> {
+    let out: Vec<Line> = [section("What it touches", "on a session's page", width)]
+    for said in [
+        "▲ Dangerous: could lose work, open up the computer or break it. △ Careful: hard to undo, or reaches outside the project. Seeing neither is no promise that all is well.",
+        "What it reaches lists the parts of the computer, from everyday to deepest. ■ means something was changed, ▣ that it may have been, □ that it was only looked at.",
+        "Files and folders: every one named in the log. ✕ means deleted. A file changed by two agents is marked, as one may overwrite the other.",
+        "Open on your computer now: programs the session started that are still running.",
+        "All this is judged from the commands Claude's log shows. Lookout can't see inside scripts. Press D for the exact commands.",
+    ] { append(mut out, wrapped(said, text_ink(), 0, width)) }
+    out.push(blank())
+    out
+}
+
+/// The version comes first, because the warning on the other pages leads here.
+priv fn help_page_lines(s: State, width: u64) -> Vec<Line> {
+    let out = version_section(s, width)
+    append(mut out, help_lines(width))
+    out
+}
+
+priv fn help_lines(width: u64) -> Vec<Line> {
+    let out: Vec<Line> = [section("What the symbols mean", "", width)]
+    let needs = session_badge(.NeedsYou, 0)
+    let working = session_badge(.Working, 0)
+    let resting = session_badge(.Resting, 0)
+    let quiet = helper_badge(.Quiet, 0)
+    let finished = helper_badge(.Finished, 0)
+    let stopped = helper_badge(.Stopped, 0)
+    let meanings = [
+        (needs, "Claude is waiting for your OK or your answer."),
+        (working, "Busy now. The symbol turns while you watch."),
+        (quiet, "Quiet isn't broken. A helper has written nothing for a while; long work is often silent."),
+        (resting, "Finished its turn and waiting for your next request. A helper marked Ended stopped with its session."),
+        (finished, "The helper completed its job."),
+        (stopped, "Stopped before finishing. ▲ also marks things to check."),
+    ]
+    for (look, what) in meanings { append(mut out, help_entry("${look.glyph} ${look.word}", look.ink, what, width)) }
+    out.push(blank())
+    out.push(section("Keys", "", width))
+    let keys = [
+        ("↑ ↓ or k j", "Choose a session. On its page: pick a helper, or scroll."),
+        ("→ or I", "See more: open a session's page, or the picked helper. A second click does too."),
+        ("Enter", "Go to the session itself, to answer it or type. Also from its page."),
+        ("Esc or ←", "Go back to where you came from."),
+        ("PgUp PgDn", "Scroll a page. The mouse wheel scrolls too."),
+        ("Tab", "On a session's page with two lists: scroll the other one. The mouse wheel scrolls the one under the pointer."),
+        ("F", "On a session's page: jump to Files and folders, and back to the top."),
+        ("N", "Show who needs you, then the next one."),
+        ("W", "Keep a resting session's conversation warm: sends Claude one short message, after asking you."),
+        ("B", "Browser page."),
+        ("D", "Technical details on or off."),
+        ("H", "Hide names, folders, jobs, file names and what was said."),
+        ("?", "This help."),
+        ("Q", "Quit. Your sessions keep running."),
+    ]
+    for (key, what) in keys { append(mut out, help_entry(key, press_ink(), what, width)) }
+    out.push(blank())
+    append(mut out, cache_help(width))
+    append(mut out, reach_help(width))
+    append(mut out, spend_help(width))
+    out.push(section("Good to know", "", width))
+    append(mut out, wrapped("The small bars show how much was done in each of the last 10 minutes. An action is one thing Claude did, such as reading a file.", text_ink(), 0, width))
+    append(mut out, wrapped("Lookout only looks, unless you press Keep warm. It never answers or approves anything for you.", text_ink(), 0, width))
+    out
+}

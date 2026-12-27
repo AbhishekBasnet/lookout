@@ -1,0 +1,97 @@
+namespace lookout.screen
+
+test "the selection stays on the same session when the order changes" {
+    let s = started(usual())
+    key(mut s, 'j')
+    assert chosen_row(s, 80, 24, "Garden")
+    let next = usual()
+    next[2].state = .NeedsYou
+    next[2].state_age_s = 9000
+    update(mut s, .Looked(a_snapshot(next)))
+    assert s.cursor is .Session { pid: 1 }
+}
+
+test "when the selected session vanishes its neighbour is selected" {
+    let s = started(usual())
+    key(mut s, 'j')
+    update(mut s, .Looked(a_snapshot([a_session(2, "Shop", .NeedsYou, []), a_session(3, "Blog", .Resting, [])])))
+    assert s.cursor is .Session { pid: 3 }
+    update(mut s, .Looked(a_snapshot([])))
+    assert s.cursor is .Nothing
+    update(mut s, .Looked(a_snapshot(usual())))
+    assert s.cursor is .Session { pid: 2 }
+}
+
+test "a picked helper is followed by id and dropped back to its session when it goes" {
+    let s = started(usual())
+    key(mut s, 'j')
+    key(mut s, terminal.KEY_RIGHT)
+    key(mut s, 'j')
+    key(mut s, 'j')
+    let next = usual()
+    next[0].helpers = [a_helper("h2", "Compare libraries", .Quiet, "Reading x", false), a_helper("h0", "New job", .Working, "Reading y", false)]
+    update(mut s, .Looked(a_snapshot(next)))
+    assert s.cursor is .Helper { pid: 1, id: _ }
+    assert chosen_row(s, 80, 24, "◌ Compare libraries") && shows(screen_at(s, 80, 24), "Quiet · ")
+    let gone = usual()
+    gone[0].helpers = []
+    update(mut s, .Looked(a_snapshot(gone)))
+    assert s.cursor is .Session { pid: 1 } && s.page is .Session { pid: 1 }
+}
+
+test "a helper page whose helper disappears returns to the list and says so" {
+    let s = started(usual())
+    update(mut s, .PickHelper("h1"))
+    let gone = usual()
+    gone[0].helpers = []
+    update(mut s, .Looked(a_snapshot(gone)))
+    assert shows(screen_at(s, 80, 24), "That helper is no longer listed.")
+}
+
+test "N selects who needs you and then the next one" {
+    let sessions = usual()
+    sessions[2].state = .NeedsYou
+    sessions[2].state_age_s = 10
+    let s = started(sessions)
+    key(mut s, '?')
+    key(mut s, 'n')
+    assert s.cursor is .Session { pid: 2 }
+    key(mut s, 'n')
+    assert s.cursor is .Session { pid: 3 }
+}
+
+test "clicking a row selects it and clicking a tab changes page" {
+    let s = started(usual())
+    let app = tui.TestApp.new<lookout.model.Msg>(80, 24)
+    app.draw { mut v => draw(s, mut v) }
+    let row = 0u16
+    for i in 0..24u16 { if shows(app.row(i.to_u64()), " Garden ") { row = i } }
+    if app.click(10, row) is .Some(at) { update(mut s, app.rt.view.msgs[at].clone()) }
+    assert s.cursor is .Session { pid: 1 }
+    app.draw { mut v => draw(s, mut v) }
+    let header = app.row(0)
+    let at_byte = header.find("Browser")?
+    if app.click(at_byte.to_u16(), 0) is .Some(at) { update(mut s, app.rt.view.msgs[at].clone()) }
+    assert s.page is .Browser
+}
+
+test "after the list regroups a click still picks the session drawn on that row" {
+    let s = started(usual())
+    let next = usual()
+    next[2].state = .NeedsYou
+    next[1].state = .Resting
+    update(mut s, .Looked(a_snapshot(next.clone())))
+    for x in next {
+        let app = tui.TestApp.new<lookout.model.Msg>(80, 24)
+        app.draw { mut v => draw(s, mut v) }
+        let clicked = false
+        // From row 2, because the bar at the top names a session too.
+        for i in 2..24u16 {
+            if !shows(app.row(i.to_u64()), " ${x.name} ") { continue }
+            if app.click(10, i) is .Some(at) { update(mut s, app.rt.view.msgs[at].clone()) }
+            clicked = true
+            break
+        }
+        assert clicked && s.cursor is .Session { pid } && pid == x.pid
+    }
+}

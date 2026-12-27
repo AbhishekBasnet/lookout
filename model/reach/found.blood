@@ -1,0 +1,83 @@
+/// PURPOSE  Collect what a command reaches as its parts are judged.
+/// WHY      Every rule only adds: a layer, a worse risk, a more telling kind. Order can't
+///          make a command look safer.
+/// EFFECTS  none
+namespace lookout.model
+
+/// What sort of thing ran, the least telling first. A command line takes the last of these it holds.
+@derive(Copy, Eq)
+priv enum Sort { Commands, Web, Git, ShellScript, Script, NodeScript, PythonScript, Container, Build, Tests, Install }
+
+priv fn sort_rank(s: Sort) -> u64 {
+    match s {
+        .Commands => 0, .Web => 1, .Git => 2, .ShellScript => 3, .Script => 4, .NodeScript => 5,
+        .PythonScript => 6, .Container => 7, .Build => 8, .Tests => 9, .Install => 10,
+    }
+}
+
+priv fn sort_words(s: Sort) -> str {
+    match s {
+        .Commands => "Shell commands", .Web => "Web request", .Git => "Git", .ShellScript => "Shell script",
+        .Script => "Script", .NodeScript => "Node script", .PythonScript => "Python script",
+        .Container => "Container", .Build => "Build", .Tests => "Tests", .Install => "Package install",
+    }
+}
+
+priv fn layer_rank(l: Layer) -> u64 {
+    match l { .Project => 0, .YourFiles => 1, .Internet => 2, .Programs => 3, .Software => 4, .System => 5, .Admin => 6, .Hardware => 7 }
+}
+
+priv fn risk_rank(r: Risk) -> u64 {
+    match r { .Ordinary => 0, .Careful => 1, .Dangerous => 2 }
+}
+
+/// `secret`, `sends`, `downloads` and `stdin_runs` are only used to spot two halves of a
+/// danger in one pipeline.
+pub struct Found {
+    layers: u64 = 0,
+    changes: bool = false,
+    risk: Risk = Risk.Ordinary,
+    why: str = "",
+    sort: Sort = Sort.Commands,
+    secret: bool = false,
+    sends: bool = false,
+    downloads: bool = false,
+    stdin_runs: bool = false,
+    // Where a download was saved.
+    saved: str = "",
+}
+
+pub fn Found.touch(mut f: Found, l: Layer) { f.layers = f.layers | (1u64 << layer_rank(l)) }
+
+pub fn Found.careful(mut f: Found, why: str) { f.flag(.Careful, why) }
+
+pub fn Found.danger(mut f: Found, why: str) { f.flag(.Dangerous, why) }
+
+pub fn Found.flag(mut f: Found, risk: Risk, why: str) {
+    if risk_rank(risk) > risk_rank(f.risk) {
+        f.risk = risk
+        f.why = why.clone()
+    }
+}
+
+pub fn Found.is_a(mut f: Found, s: Sort) {
+    if sort_rank(s) > sort_rank(f.sort) { f.sort = s }
+}
+
+pub fn Found.merge(mut f: Found, o: Found) {
+    f.layers = f.layers | o.layers
+    f.changes = f.changes || o.changes
+    f.flag(o.risk, o.why)
+    f.is_a(o.sort)
+    f.secret = f.secret || o.secret
+    f.sends = f.sends || o.sends
+    f.downloads = f.downloads || o.downloads
+}
+
+pub fn Found.reach(f: Found, kind: str) -> Reach {
+    let layers: Vec<Layer> = []
+    for l in [Layer.Project, Layer.YourFiles, Layer.Internet, Layer.Programs, Layer.Software, Layer.System, Layer.Admin, Layer.Hardware] {
+        if (f.layers >> layer_rank(l)) & 1 == 1 { layers.push(l) }
+    }
+    Reach { kind: kind.clone(), layers, changes: f.changes, risk: f.risk, why: f.why.clone() }
+}

@@ -1,0 +1,112 @@
+/// PURPOSE  The H key: swap names, folders, jobs and file names for neutral words.
+/// WHY      Rewriting the data once, before any page sees it, means no page can leak.
+/// RULES    Any text that could name the user's work is replaced, never trimmed.
+/// EFFECTS  none
+namespace lookout.screen
+
+priv const MAIN_SESSION: str = "The main session"
+
+/// Keeps the kind of work ("Changing a file") and drops what it was done to.
+priv fn neutral_words(plain: str) -> str {
+    let kinds = [
+        ("Reading", "Reading something"), ("Changing", "Changing a file"), ("Searching", "Searching"),
+        ("Running", "Running a command"), ("Checking", "Checking something"), ("Opening", "Opening something"),
+        ("Using", "Using a tool"), ("Asking", "Asking a question"),
+    ]
+    for (start, words) in kinds { if plain.starts_with(start) { return words.clone() } }
+    "Doing something"
+}
+
+/// Keeps what kind of thing it was and how risky; drops what it was done to.
+priv fn hide_deed(mut d: lookout.model.Deed) {
+    let words = neutral_words(d.say.plain)
+    d.say = lookout.model.Phrase { plain: words.clone(), full: words }
+}
+
+/// Paths become numbers, the same one for every agent, so that shared files stay shared.
+priv fn hide_paths(mut x: lookout.model.Session) {
+    let numbers = Map.new<str, u64>()
+    // One spelling first, or one file would get two numbers and a clash would be hidden.
+    let home = session_home(x)
+    number_paths(home, mut x.facts, mut numbers)
+    for i in 0..x.helpers.len() { number_paths(home, mut x.helpers[i].facts, mut numbers) }
+}
+
+priv fn number_paths(home: str, mut f: lookout.model.LogFacts, mut numbers: Map<str, u64>) {
+    for i in 0..f.visits.len() {
+        let next = numbers.len() + 1
+        let path = normal(f.visits[i].path, home)
+        if f.visits[i].path.ends_with("/") { f.visits[i].is_folder = true }
+        let n = numbers.lookup(path) ?? next
+        if n == next { numbers.insert(path, n) }
+        // "File" or "Folder" is worded after joining: spellings can differ on which it is.
+        f.visits[i].path = "$HIDDEN_PLACE$n"
+    }
+}
+
+priv fn hide_facts(mut f: lookout.model.LogFacts) {
+    for i in 0..f.steps.len() {
+        let words = neutral_words(f.steps[i].say.plain)
+        f.steps[i].say = lookout.model.Phrase { plain: words.clone(), full: words }
+    }
+    for i in 0..f.deeds.len() { hide_deed(mut f.deeds[i]) }
+    for i in 0..f.risky.len() { hide_deed(mut f.risky[i]) }
+    f.setup.branch = hidden_text(f.setup.branch)
+    f.talk.asked = hidden_text(f.talk.asked)
+    f.talk.reply = hidden_text(f.talk.reply)
+    f.talk.question = hidden_text(f.talk.question)
+}
+
+/// Keeps only whether there was something, so a page can still say "ends with a question".
+priv fn hidden_text(text: str) -> str { if text.is_empty() { "" } else { "(hidden)" } }
+
+/// A helper's id and job as they arrived: all that naming it without its job takes.
+priv struct Named { id: str, job: str }
+
+/// Numbers follow ids, not screen order, so a label stays with its helper.
+priv fn helper_label(helpers: Vec<Named>, id: str) -> str {
+    let rank = 1u64
+    for h in helpers { if h.id < id { rank += 1 } }
+    "Helper $rank"
+}
+
+priv fn hidden_who(helpers: Vec<Named>, who: str) -> str {
+    if who == MAIN_SESSION { return who.clone() }
+    for h in helpers { if h.job == who { return helper_label(helpers, h.id) } }
+    "A helper"
+}
+
+priv fn hide_session(mut x: lookout.model.Session, rank: u64) {
+    let named: Vec<Named> = []
+    for h in x.helpers { named.push(Named { id: h.id.clone(), job: h.job.clone() }) }
+    x.name = "Session $rank"
+    x.folder = "a folder"
+    hide_paths(mut x)
+    for i in 0..x.programs.len() { x.programs[i].name = "A program" }
+    hide_facts(mut x.facts)
+    for i in 0..x.facts.tab_uses.len() { x.facts.tab_uses[i].who = hidden_who(named, x.facts.tab_uses[i].who) }
+    for i in 0..x.helpers.len() {
+        x.helpers[i].job = helper_label(named, x.helpers[i].id)
+        x.helpers[i].kind = ""
+        hide_facts(mut x.helpers[i].facts)
+        for j in 0..x.helpers[i].facts.tab_uses.len() {
+            x.helpers[i].facts.tab_uses[j].who = hidden_who(named, x.helpers[i].facts.tab_uses[j].who)
+        }
+    }
+    for i in 0..x.warnings.len() {
+        x.warnings[i].first = hidden_who(named, x.warnings[i].first)
+        x.warnings[i].second = hidden_who(named, x.warnings[i].second)
+    }
+}
+
+priv fn hide_names(snap: lookout.model.Snapshot) -> lookout.model.Snapshot {
+    let out = snap.clone()
+    if !out.problem.is_empty() { out.problem = "Something couldn't be read." }
+    for i in 0..out.unread.len() { out.unread[i] = "a file" }
+    for i in 0..out.sessions.len() {
+        let rank = 1u64
+        for other in snap.sessions { if other.pid < out.sessions[i].pid { rank += 1 } }
+        hide_session(mut out.sessions[i], rank)
+    }
+    out
+}

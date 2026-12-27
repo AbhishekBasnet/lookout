@@ -1,0 +1,196 @@
+namespace lookout.screen
+
+priv fn a_load(pid: u64, name: str, bytes: u64, done: bool) -> lookout.model.LoadStep {
+    lookout.model.LoadStep { pid, name: name.clone(), bytes, done }
+}
+
+/// `count` sessions of one size, the first `done` of them read.
+priv fn loads(count: u64, done: u64, bytes: u64) -> Vec<lookout.model.LoadStep> {
+    let out: Vec<lookout.model.LoadStep> = []
+    for i in 0..count { out.push(a_load(i + 1, "Project $i", bytes, i < done)) }
+    out
+}
+
+priv fn loading(move steps: Vec<lookout.model.LoadStep>) -> State {
+    let s = State.new("%99")
+    update(mut s, .Loading(steps))
+    s
+}
+
+/// No frame is ever taller or wider than its window, and nothing hostile gets through.
+priv fn assert_fits(s: State) {
+    for (cols, rows) in [(1u16, 1u16), (40u16, 10u16), (79u16, 23u16), (80u16, 24u16), (100u16, 30u16), (160u16, 50u16)] {
+        let app = tui.TestApp.new<lookout.model.Msg>(cols, rows)
+        app.draw { mut v => draw(s, mut v) }
+        assert app.text().split("\n").len() <= rows.to_u64()
+        for i in 0..rows.to_u64() {
+            assert columns_of(app.row(i)) <= cols.to_u64()
+            assert !terminal.has_term_hazard(app.row(i))
+        }
+        let rows_made = loading_rows(s, cols.to_u64(), rows.to_u64())
+        assert rows_made.len() == rows.to_u64()
+    }
+}
+
+test "the first frame shows the name and claims nothing" {
+    let s = State.new("%99")
+    for (cols, rows) in [(80u16, 24u16), (100u16, 30u16), (160u16, 50u16)] {
+        let text = screen_at(s, cols, rows)
+        assert shows(text, "█▀▀█") && shows(text, "Looking at your Claude sessions…")
+        assert !shows(text, "needs you") && !shows(text, "No Claude sessions") && !shows(text, "sessions read")
+        assert shows(text, "? Help") && shows(text, "H Hide names") && shows(text, "Q Quit")
+        assert !shows(text, "Go to session") && !shows(text, "Details") && !shows(text, "B Browser")
+    }
+    assert_fits(s)
+}
+
+test "each stage says how far it is and what each session is doing" {
+    for done in 0..6u64 {
+        let s = loading(loads(5, done, 1000))
+        for (cols, rows) in [(80u16, 24u16), (100u16, 30u16), (160u16, 50u16)] {
+            let text = screen_at(s, cols, rows)
+            assert shows(text, "$done of 5 sessions read") && shows(text, "█▀▀█")
+            assert shows(text, "Project 0") && shows(text, "Project 4")
+            assert shows(text, "reading") == (done < 5)
+            assert shows(text, "waiting") == (done < 4)
+            assert !shows(text, "%")
+        }
+        assert_fits(s)
+    }
+}
+
+test "one session is worded as one, and none keeps the first frame" {
+    assert shows(screen_at(loading(loads(1, 0, 5)), 80, 24), "0 of 1 session read")
+    let empty = loading([])
+    assert !shows(screen_at(empty, 80, 24), "read")
+    assert_fits(empty)
+}
+
+test "the bar weighs sizes, counts when none is known, and never goes back" {
+    assert thousandths_read([a_load(1, "a", 900, true), a_load(2, "b", 100, false)]) == 900
+    assert thousandths_read(loads(4, 1, 0)) == 250
+    assert thousandths_read(loads(3, 3, 18446744073709551615)) == 1000
+    assert thousandths_read([]) == 0
+    let s = loading([a_load(1, "a", 500, true), a_load(2, "b", 500, false)])
+    update(mut s, .Loading([a_load(1, "a", 500, true), a_load(2, "b", 500, false), a_load(3, "c", 9000, false)]))
+    assert s.progress == 500
+    assert shows(screen_at(s, 80, 24), "1 of 3 sessions read")
+}
+
+test "forty sessions keep the one being read in sight and say how many more" {
+    for done in [0u64, 1, 20, 39, 40] {
+        let s = loading(loads(40, done, 10))
+        for (cols, rows) in [(80u16, 24u16), (100u16, 30u16), (160u16, 50u16)] {
+            let text = screen_at(s, cols, rows)
+            assert shows(text, "$done of 40 sessions read")
+            // Only the tall window holds all forty.
+            assert shows(text, " more") == (rows < 50)
+            assert !shows(text, "█▀▀█")
+            let looked_for = std.num.min(done, 39)
+            assert shows(text, "Project $looked_for ")
+        }
+        assert_fits(s)
+    }
+}
+
+test "the big name is left out before any session is" {
+    let s = loading(loads(12, 2, 10))
+    let small = screen_at(s, 80, 24)
+    assert !shows(small, "█▀▀█") && shows(small, "Project 11") && !shows(small, " more")
+    assert shows(screen_at(s, 160, 50), "█▀▀█")
+}
+
+test "very long and hostile names are cut and made harmless" {
+    let long = ""
+    for _ in 0..600 { long.push("é写") }
+    let nasty = "ok\x1b]52;c;ZXZpbA==\x07\x1b[2J\u{9b}31m\u{202e}gpj\r\n\tend"
+    let s = loading([a_load(1, long, 10, true), a_load(2, nasty, 10, false), a_load(3, "", 0, false)])
+    assert shows(screen_at(s, 80, 24), "é写")
+    assert_fits(s)
+    let app = tui.TestApp.new<lookout.model.Msg>(80, 24)
+    app.draw { mut v => draw(s, mut v) }
+    let sent = app.ansi_str()
+    assert !shows(sent, "]52;") && !shows(sent, "\u{202e}") && !shows(sent, "\u{9b}")
+}
+
+test "H hides names while loading, numbered as they are afterwards" {
+    let s = loading([a_load(9, "zzlate", 10, true), a_load(3, "zzearly", 10, false)])
+    key(mut s, 'h')
+    let text = screen_at(s, 80, 24)
+    assert !shows(text, "zz") && shows(text, "Session 2") && shows(text, "Session 1")
+    assert shows(text, "H Show names")
+    key(mut s, 'h')
+    assert shows(screen_at(s, 80, 24), "zzearly")
+}
+
+test "keys work while loading and no page claims anything" {
+    let s = loading(loads(3, 1, 10))
+    for code in [terminal.KEY_ENTER, terminal.KEY_RIGHT, terminal.KEY_DOWN, terminal.KEY_PAGE_DOWN, 'i', 'f', 'n', 'd'] {
+        assert !key(mut s, code)
+    }
+    assert take_order(mut s) is .None && s.page is .Sessions
+    key(mut s, 'b')
+    let browser = screen_at(s, 80, 24)
+    assert shows(browser, "1 of 3 sessions read") && !shows(browser, "No recent browser")
+    key(mut s, terminal.KEY_DOWN)
+    key(mut s, '?')
+    let help = screen_at(s, 80, 24)
+    assert shows(help, "What the symbols mean") && !shows(help, "Nothing needs you")
+    key(mut s, terminal.KEY_ESCAPE)
+    assert shows(screen_at(s, 80, 24), "1 of 3 sessions read")
+    assert key(mut s, 'q')
+}
+
+test "the first look takes over, and a late loading message is ignored" {
+    let s = loading(loads(3, 1, 10))
+    update(mut s, .Looked(a_snapshot(usual())))
+    let after = screen_at(s, 100, 30)
+    assert shows(after, "Garden") && !shows(after, "sessions read")
+    update(mut s, .Loading(loads(3, 0, 10)))
+    assert screen_at(s, 100, 30) == after && s.loading.is_empty()
+}
+
+test "the middle of the page says how to quit, at every size and with few sessions" {
+    for count in [0u64, 1, 5, 40] {
+        let s = loading(loads(count, 0, 10))
+        for (cols, rows) in [(80u16, 24u16), (100u16, 30u16), (160u16, 50u16)] {
+            let text = screen_at(s, cols, rows)
+            // Forty sessions need every row they can get.
+            assert shows(text, "Press Q to quit") == (count < 40)
+            assert shows(text, "Q Quit")
+        }
+        assert_fits(s)
+    }
+}
+
+test "the quit line is left out after the large name and before any session" {
+    let named = screen_at(loading(loads(13, 0, 10)), 80, 24)
+    assert !shows(named, "█▀▀█") && shows(named, "Press Q to quit") && !shows(named, " more")
+    let full = screen_at(loading(loads(15, 0, 10)), 80, 24)
+    assert !shows(full, "Press Q") && shows(full, "Project 14") && !shows(full, " more")
+}
+
+test "with everything read the bar is full and every row says so" {
+    for count in [1u64, 5] {
+        let s = loading(loads(count, count, 10))
+        for (cols, rows) in [(80u16, 24u16), (100u16, 30u16), (160u16, 50u16)] {
+            let text = screen_at(s, cols, rows)
+            let noun = if count == 1 { "session" } else { "sessions" }
+            assert shows(text, "$count of $count $noun read") && shows(text, repeated("━", 60))
+            assert !shows(text, "reading") && !shows(text, "waiting")
+            assert shows(text, "Press Q to quit")
+        }
+        assert_fits(s)
+    }
+}
+
+test "Q quits at every stage of loading, and from Help" {
+    assert key(mut State.new(""), 'q')
+    for done in 0..4u64 {
+        let s = loading(loads(3, done, 10))
+        assert key(mut s, 'q') && key(mut s, 'Q')
+        key(mut s, '?')
+        assert key(mut s, 'q')
+    }
+    assert key(mut loading([]), 'q')
+}

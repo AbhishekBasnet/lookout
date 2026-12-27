@@ -1,0 +1,67 @@
+/// PURPOSE  The frame of a titled panel: title on the left of the top border, a short note on
+///          the right of it, and below it "↓ more" and another note.
+/// WHY      Facts set into the border save rows, and every page gets the same frame.
+/// RULES    When it is narrow the notes go first; the title is only ever shortened.
+/// EFFECTS  none (paint.blood draws it)
+namespace lookout.screen
+
+/// Only the panel holding the selection has a bright border.
+@derive(Copy)
+priv enum Focus { Here, Elsewhere }
+
+/// ```
+/// ╭─ Online shop ────────────── ◆ Needs you ─╮   title, note
+/// │ rows                                     │
+/// ╰─────────────────── ~/projects/shop ──────╯   foot
+/// ```
+/// Leave `note` as [] or `foot` as "" to have an unbroken border there.
+priv struct Panel { title: str, note: Vec<Span>, foot: str, focus: Focus }
+
+/// A panel with a title and nothing else.
+priv fn titled(title: str) -> Panel { Panel { title: title.clone(), note: [], foot: "", focus: .Elsewhere } }
+
+/// The frame of a page that fills the screen, which Esc leaves.
+priv fn text_page(title: str) -> Panel { Panel { title: title.clone(), note: [], foot: "Esc Back", focus: .Elsewhere } }
+
+/// Columns left for rows once the border and one space each side are taken off.
+priv fn panel_inside(width: u64) -> u64 { width - std.num.min(width, 4) }
+
+/// How far a panel can be scrolled before its last line reaches the bottom.
+priv fn scroll_limit(lines: u64, panel_height: u64) -> u64 {
+    let room = if panel_height > 2 { panel_height - 2 } else { 0 }
+    if lines > room { lines - room } else { 0 }
+}
+
+priv fn panel_edge(p: Panel) -> tui.Color { match p.focus { .Here => press_ink(), .Elsewhere => edge_ink() } }
+
+priv fn panel_top(p: Panel, width: u64) -> Vec<Span> {
+    border_row(("╭", "╮"), [strong(p.title, text_ink())], p.note, panel_edge(p), width)
+}
+
+/// `more` says that rows are left below, so nobody takes a cut page for a whole one.
+priv fn panel_bottom(p: Panel, width: u64, more: bool) -> Vec<Span> {
+    let foot: Vec<Span> = if p.foot.is_empty() { [] } else { [span(shorten_name(p.foot, width / 2), faint_ink())] }
+    border_row(("╰", "╯"), if more { [span("↓ more", soft_ink())] } else { [] }, foot, panel_edge(p), width)
+}
+
+priv fn border_row(corners: (str, str), start: Vec<Span>, end: Vec<Span>, edge: tui.Color, width: u64) -> Vec<Span> {
+    if width < 8 { return [span(repeated("─", width), edge)] }
+    // Each label has a space either side, and keeps one dash between it and the corner.
+    let end_width = if end.is_empty() || spans_width(end) + 14 > width { 0 } else { spans_width(end) + 2 }
+    let title = clip(start, width - 7 - end_width)
+    let title_width = if title.is_empty() { 0 } else { spans_width(title) + 2 }
+    let out: Vec<Span> = [span("${corners.0}─", edge)]
+    if title_width > 0 {
+        out.push(span(" ", edge))
+        for s in title { out.push(s.clone()) }
+        out.push(span(" ", edge))
+    }
+    out.push(span(repeated("─", width - 4 - title_width - end_width), edge))
+    if end_width > 0 {
+        out.push(span(" ", edge))
+        for s in end { out.push(s.clone()) }
+        out.push(span(" ", edge))
+    }
+    out.push(span("─${corners.1}", edge))
+    out
+}

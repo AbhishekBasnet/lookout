@@ -1,0 +1,33 @@
+namespace lookout.screen
+
+priv fn talkative(text: str) -> lookout.model.Session {
+    let x = a_session(1, "Garden", .Resting, [])
+    x.facts.talk = lookout.model.Talk { asked: text.clone(), asked_ns: 1, reply: text.clone(), question: text.clone(), reply_ns: 2 }
+    x.facts.requests = [lookout.model.Request { id: text.clone(), at_ns: 1, keep: .OneHour }]
+    x
+}
+
+test "conversation text arrives without control characters and keeps its whole length" {
+    let x = talkative("a\u{1b}[31mb\u{7}${std.text.repeat("漢", 600)}…")
+    clean_session(mut x)
+    for text in [x.facts.talk.asked, x.facts.talk.reply, x.facts.talk.question] {
+        assert !std.text.contains(text, "\u{1b}")
+        assert !std.text.contains(text, "\u{7}")
+        assert text.ends_with("漢…")
+    }
+    assert x.facts.requests.len() == 0
+}
+
+test "hiding names hides conversation text but not that there was some" {
+    let out = hide_names(a_snapshot([talkative("zzsecret"), a_session(2, "Shop", .Resting, [])]))
+    assert out.sessions[0].facts.talk == lookout.model.Talk { asked: "(hidden)", asked_ns: 1, reply: "(hidden)", question: "(hidden)", reply_ns: 2 }
+    assert out.sessions[1].facts.talk == lookout.model.Talk {}
+}
+
+test "a refused step still says so when names are hidden" {
+    let x = talkative("")
+    x.facts.steps[0].refusal = .ByPerson
+    x.facts.steps[0].done = true
+    hide_session(mut x, 1)
+    assert lookout.model.last_words(x.facts, true) == "You didn't let it read something"
+}

@@ -1,0 +1,114 @@
+/// PURPOSE  Check the reading of Claude's input box against screens as they were measured.
+/// WHY      A wrong "empty" would send the person's half-typed text.
+/// EFFECTS  none
+namespace lookout.action
+
+priv fn ib_rule() -> str { "\u{1b}[38;5;244m${std.text.repeat("─", 30)}\u{1b}[39m" }
+
+priv fn ib_screen(prompt: str) -> str { "Claude said something\n${ib_rule()}\n$prompt\n${ib_rule()}\n  ? for shortcuts\n" }
+
+priv fn ib_state(prompt: str, x: u64) -> BoxState { box_state(ib_screen(prompt), x, 2) }
+
+priv const IB_SUGGESTION: str = "\u{1b}[39m❯\u{a0}\u{1b}[2mTry \"fix typecheck errors\"\u{1b}[0m"
+
+test "an empty box, with or without a dim suggestion, is empty" {
+    assert ib_state(IB_SUGGESTION, 2) == .Empty
+    assert ib_state("❯\u{a0}", 2) == .Empty
+    assert ib_state("❯", 2) == .Empty
+}
+
+test "typed text is seen wherever the cursor is" {
+    assert ib_state("\u{1b}[39m❯\u{a0}half typed", 12) == .Typed
+    assert ib_state("\u{1b}[39m❯\u{a0}half typed", 2) == .Typed
+    assert ib_state("❯\u{a0}\u{1b}[2mTry\u{1b}[22m x", 2) == .Typed
+    assert ib_state("❯\u{a0}\u{1b}[2mTry\u{1b}[m x", 2) == .Typed
+    assert ib_state("❯\u{a0}\u{1b}[2mTry\u{1b}[1;0m x", 2) == .Typed
+}
+
+test "a cursor away from the start means something is typed" {
+    assert ib_state("❯\u{a0}", 3) == .Typed
+    assert ib_state(IB_SUGGESTION, 0) == .Typed
+}
+
+test "text of several lines is typed text" {
+    let screen = "${ib_rule()}\n❯\u{a0}one\n  two\n${ib_rule()}"
+    assert box_state(screen, 2, 1) == .Typed
+    assert box_state("${ib_rule()}\n❯\u{a0}\n  two\n${ib_rule()}", 2, 1) == .Typed
+}
+
+test "something other than the box is not seen" {
+    assert ib_state("Do you want to proceed?", 2) == .NotSeen
+    assert ib_state("  ❯ 1. Yes", 2) == .NotSeen
+    assert ib_state("", 2) == .NotSeen
+    assert box_state("menu\n❯\u{a0}\n${ib_rule()}", 2, 1) == .NotSeen
+    assert box_state("${ib_rule()} a name ──\n❯\u{a0}\n${ib_rule()}", 2, 1) == .Empty
+}
+
+test "a colour's own numbers are not read as dim" {
+    assert ib_state("❯\u{a0}\u{1b}[38;2;1;2;3mhalf", 2) == .Typed
+    assert ib_state("❯\u{a0}\u{1b}[48;5;2mhalf", 2) == .Typed
+    assert ib_state("❯\u{a0}\u{1b}[38;5;2mhalf", 2) == .Typed
+    assert ib_state("❯\u{a0}\u{1b}[58;2;2;2;2mhalf", 2) == .Typed
+    assert ib_state("❯\u{a0}\u{1b}[38;5;0;2msuggestion", 2) == .Empty
+    assert ib_state("❯\u{a0}\u{1b}[2;38;2;0;0;0msuggestion", 2) == .Empty
+}
+
+test "an escape that isn't a colour code is not understood" {
+    for odd in ["\u{1b}]8;;x\u{1b}\\", "\u{1b}[2K", "\u{1b}[4:3m", "\u{1b}(B", "\u{1b}", "\u{1b}[2", "\u{1b}[99999999999999999999999m"] {
+        assert ib_state("❯\u{a0}$odd", 2) == .NotSeen
+    }
+}
+
+test "no cut-off screen and no cursor number stops the app" {
+    let screen = ib_screen(IB_SUGGESTION)
+    for end in 0..screen.len() {
+        if !screen.is_char_boundary(end) { continue }
+        let part: str = screen[0..end].clone()
+        for y in 0..7 {
+            let _ = box_state(part, 2, y)
+        }
+    }
+    for n in [0u64, 1, 5, 6, 100000, std.u64.MAX - 1, std.u64.MAX] {
+        assert box_state(screen, 2, n) != .Empty
+        assert box_state(screen, n, 2) == .Empty || box_state(screen, n, 2) == .Typed
+    }
+    assert box_state("", 2, 0) == .NotSeen
+    assert box_state("", 2, 1) == .NotSeen
+}
+
+priv const IB_OURS: str = "Please reply only: ok."
+
+priv fn ib_holds(rows: str, y: u64) -> bool { box_holds("said\n${ib_rule()}\n$rows\n${ib_rule()}\n  hint\n", y, IB_OURS) }
+
+test "our message is seen on one row or wrapped over several" {
+    assert ib_holds("❯\u{a0}Please reply only: ok.", 2)
+    assert ib_holds("❯\u{a0}Please reply\n  only: ok.", 3)
+    assert ib_holds("❯\u{a0}Please\n  reply only:\n  ok.", 4)
+    assert ib_holds("❯\u{a0}Please\n  reply only:\n  ok.", 2)
+    assert ib_holds("\u{1b}[39m❯\u{a0}Please \u{1b}[38;5;2mreply\u{1b}[0m only:\n\u{1b}[2m  ok.\u{1b}[0m", 2)
+}
+
+test "anything more or less than our message is not it" {
+    assert !ib_holds("❯\u{a0}Please reply only: ok.x", 2)
+    assert !ib_holds("❯\u{a0}Please reply", 2)
+    assert !ib_holds("❯\u{a0}", 2)
+    assert !ib_holds("❯\u{a0}Please reply only: ok.\n", 3)
+    assert !ib_holds("❯\u{a0}Please reply only: ok.\n  ", 2)
+    assert !ib_holds("❯\u{a0}Please reply only: ok.\u{1b}[2K", 2)
+}
+
+test "no box, no message" {
+    let line = "❯\u{a0}Please reply only: ok."
+    assert !box_holds("said\n$line\n${ib_rule()}", 1, IB_OURS)
+    assert !box_holds("${ib_rule()}\n$line\nsaid", 1, IB_OURS)
+    assert !box_holds("${ib_rule()}\nPlease reply only: ok.\n${ib_rule()}", 1, IB_OURS)
+    assert !box_holds("$line\n${ib_rule()}", 0, IB_OURS)
+    assert !ib_holds("$line${std.text.repeat("\n  a", 12)}", 14)
+    for y in [0u64, 6, 100000, std.u64.MAX] { assert !ib_holds(line, y) }
+}
+
+test "after Enter a line break added to the message does not pass for sent" {
+    assert box_keeps("${ib_rule()}\n❯\u{a0}Please reply only: ok.\n  \n${ib_rule()}", 2, IB_OURS) is .Some(true)
+    assert box_keeps("${ib_rule()}\n❯\u{a0}\n${ib_rule()}", 1, IB_OURS) is .Some(false)
+    assert box_keeps("a menu", 0, IB_OURS) is .None
+}
