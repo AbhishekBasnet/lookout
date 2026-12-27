@@ -171,7 +171,18 @@ pub enum TalkSize { NotKnown, Short, Medium, Long }
 /// `name` is the program and at most its script's file name, never its other arguments: they can
 /// hold passwords. `ports` are those it accepts connections on. `memory_kb` is 0 if not known.
 @derive(Eq, Show)
-pub struct Program { pid: u64, name: str, age_s: u64, memory_kb: u64 = 0, ports: Vec<u64> = [] }
+/// `command` is the process Claude itself started that this one belongs to (often a hidden shell),
+/// `command_start` its start in clock ticks since boot, and `command_age_s` its age.
+pub struct Program { pid: u64, name: str, age_s: u64, memory_kb: u64 = 0, ports: Vec<u64> = [], command: u64 = 0, command_start: u64 = 0, command_age_s: u64 = 0 }
+
+/// The tool call that started a command, as far as the log can tell. `helper` is the id of the
+/// helper that made it, "" for the main session.
+pub struct Origin { helper: str, deed: Deed }
+
+/// A command that has run for a long time, with everything it started in turn (long_run.blood).
+/// `command` and `start` together say which one: Linux gives a number out again later.
+/// `name` follows the rules of `Program.name`.
+pub struct LongRun { command: u64, start: u64, name: str, age_s: u64, from: Option<Origin> = Option.None }
 
 /// One running Claude Code session. Identity is `pid` + `proc_start`, because the
 /// session id changes when the user runs /clear.
@@ -195,6 +206,8 @@ pub struct Session {
     size: TalkSize = TalkSize.NotKnown,
     // Longest running first.
     programs: Vec<Program> = [],
+    // Longest running first. Servers are left out: they are meant to stay on.
+    long_runs: Vec<LongRun> = [],
 }
 
 /// Two helpers seen on one tab, or a browser call that named no tab.
@@ -248,8 +261,15 @@ pub enum Msg {
     PressedKeepWarm,
     /// The answer to `Order.KeepWarm`: "" when the message was typed, otherwise why not.
     KeptWarm { note: str },
+    /// S, or a click on a long run: ask what to do about it.
+    PressedLongRun,
+    /// The two answers to that question.
+    PressedStopRun,
+    PressedLetRun,
+    /// The answer to `Order.StopRun`: "" when it was stopped, otherwise what happened instead.
+    StoppedRun { note: str },
 }
 
 /// What the screen may ask the background task to do.
 @derive(Copy)
-pub enum Order { Jump { pid: u64 }, KeepWarm { pid: u64 } }
+pub enum Order { Jump { pid: u64 }, KeepWarm { pid: u64 }, StopRun { pid: u64, command: u64, start: u64 } }

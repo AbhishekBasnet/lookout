@@ -16,12 +16,14 @@ pub struct Memory {
     priv revs: u64,
     // Listening ports of the running programs; see programs/cache.blood.
     priv ports: PortCache,
+    // Which call started each running command; see programs/origins.blood.
+    priv origins: std.Map<str, lookout.model.Origin>,
     // What the look now running could not read; handed to its Snapshot.
     priv unread: Vec<str>,
 }
 
 pub fn Memory.new() -> Memory {
-    Memory { logs: std.Map.new<str, lookout.model.LogFacts>(), homes: std.Map.new<str, str>(), counted: std.Map.new<str, Counted>(), shared: std.Map.new<str, Shared>(), revs: 0, ports: new_port_cache(), unread: [] }
+    Memory { logs: std.Map.new<str, lookout.model.LogFacts>(), homes: std.Map.new<str, str>(), counted: std.Map.new<str, Counted>(), shared: std.Map.new<str, Shared>(), revs: 0, ports: new_port_cache(), origins: std.Map.new<str, lookout.model.Origin>(), unread: [] }
 }
 
 pub fn look(home: str, mut mem: Memory) -> lookout.model.Snapshot needs { std.sys.Fs, std.sys.Clock } {
@@ -35,6 +37,8 @@ pub fn look(home: str, mut mem: Memory) -> lookout.model.Snapshot needs { std.sy
     } catch { std.sys.IoError { kind, .. } => { problem = list_problem(kind) } }
     sessions.sort_by { a, b => a.pid.cmp(b.pid) }
     fill_ports(mut sessions, now_ns, mut mem.ports)
+    // After the ports: they decide what is a server.
+    fill_long_runs(mut sessions, now_ns, mut mem.origins)
     let unread = std.mem.take(mut mem.unread)
     lookout.model.Snapshot { taken_ns: now_ns, sessions, problem, unread }
 }

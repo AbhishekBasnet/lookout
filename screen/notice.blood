@@ -1,6 +1,6 @@
 /// PURPOSE  The row between the page and the key hints: one sentence about what just happened.
 /// WHY      Every page can have something to say, and it always appears in the same place.
-/// RULES    What the user just did comes first; the browser warning is shown only otherwise.
+/// RULES    What the user just did comes first; then the browser warning, then a long run.
 /// EFFECTS  none
 namespace lookout.screen
 
@@ -11,11 +11,16 @@ priv fn notice_words(s: State) -> (str, tui.Color) {
     if s.warming is .Some(pid) {
         return ("Asking Claude in ${session_name(s, pid)} to reply once…", press_ink())
     }
+    if s.stopping is .Some(_) {
+        return ("Stopping it…", press_ink())
+    }
     match s.notice {
-        .Nothing => if warning_count(sessions_of(s)) > 0 && !(s.page is .Browser) {
-            ("▲ Claude may be using one browser tab for two things at once. Press B to look.", trouble_ink())
-        } else {
+        .Nothing => if warning_count(sessions_of(s)) == 0 {
+            long_run_words(s)
+        } else if s.page is .Browser {
             ("", faint_ink())
+        } else {
+            ("▲ Claude may be using one browser tab for two things at once. Press B to look.", trouble_ink())
         },
         .Note { text } => (match s.privacy {
             .Open => text.clone(),
@@ -31,6 +36,11 @@ priv fn notice_words(s: State) -> (str, tui.Color) {
             .Open => text.clone(),
             .Hidden => hidden_refusal(text),
         }, trouble_ink()),
+        .AskRun { pid, command, start } => ask_run_words(s, Run { pid, command, start }),
+        .RunStopped => ("Stopped. Claude will see that the command ended.", soft_ink()),
+        .RunLeft => ("OK, I'll let it run and won't ask about it again.", soft_ink()),
+        // action/ never puts a name in these, so they stay as they are with names hidden.
+        .StopFailed { text } => (text.clone(), trouble_ink()),
     }
 }
 

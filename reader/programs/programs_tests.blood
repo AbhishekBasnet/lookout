@@ -80,3 +80,67 @@ test "without the children files the whole of /proc is scanned" {
         assert names(programs_of(10, mut cache)) == "server"
     }
 }
+
+test "each program names the command it belongs to, listed itself or not" {
+    provide { std.sys.MemFs } {
+        let cache = new_port_cache()
+        std.sys.Fs.make_dir_all("/proc")?
+        std.sys.write_text("/proc/uptime", "400.00 7.0\n")?
+        fake_program(10, 1, 9, 1, "claude", "12 30 ")?
+        fake_program(12, 10, 12, 5000, WRAPPER, "13 ")?
+        fake_program(13, 12, 12, 6000, "make", "14 ")?
+        fake_program(14, 13, 12, 7000, "sleep|9", "")?
+        fake_program(30, 10, 30, 8000, "server", "")?
+        let found = programs_of(10, mut cache)
+        assert found.len() == 3
+        for p in found[0..2] {
+            assert p.command == 12
+            assert p.command_start == 5000
+            assert p.command_age_s == 350
+        }
+        assert found[2].command == 30
+        assert found[2].command_age_s == 320
+    }
+}
+
+priv fn command_deed(at_ns: i64, done: bool) -> lookout.model.Deed {
+    let reach = lookout.model.Reach { kind: "Shell commands", layers: [], changes: false, risk: .Ordinary, why: "" }
+    lookout.model.Deed { call_id: "c1", at_ns, say: lookout.model.Phrase { plain: "Running", full: "" }, reach, done }
+}
+
+priv fn running_for(age: u64, deeds: Vec<lookout.model.Deed>) -> Vec<lookout.model.Session> {
+    let program = lookout.model.Program { pid: 13, name: "make", age_s: age, command: 12, command_start: 5000, command_age_s: age }
+    [lookout.model.Session {
+        pid: 10, proc_start: "1", id: "s", name: "s", folder: "~", state: .Working, waiting_for: "", state_age_s: 0,
+        pane: "", has_browser: false, log_found: true, facts: lookout.model.LogFacts { deeds: deeds.clone() }, helpers: [], pulse: [],
+        warnings: [], programs: [program],
+    }]
+}
+
+test "the call behind a command is remembered after its log drops it, until the command ends" {
+    let origins = std.Map.new<str, lookout.model.Origin>()
+    let now = 1000000000000i64
+    let young = running_for(5, [command_deed(now - 5000000000, false)])
+    fill_long_runs(mut young, now, mut origins)
+    assert young[0].long_runs.is_empty()
+    let finished = running_for(6, [command_deed(now - 5000000000, true)])
+    fill_long_runs(mut finished, now + 1000000000, mut origins)
+    let old = running_for(400, [])
+    fill_long_runs(mut old, now + 395000000000, mut origins)
+    assert old[0].long_runs.len() == 1
+    let done = false
+    if old[0].long_runs[0].from is .Some(o) { done = o.deed.done }
+    assert done
+    let none: Vec<lookout.model.Session> = []
+    fill_long_runs(mut none, now, mut origins)
+    assert origins.len() == 0
+}
+
+test "a command first met when old is not given the only call still running" {
+    let origins = std.Map.new<str, lookout.model.Origin>()
+    let now = 1000000000000i64
+    let late = running_for(400, [command_deed(now - 600000000000, false)])
+    fill_long_runs(mut late, now, mut origins)
+    assert late[0].long_runs.len() == 1
+    assert late[0].long_runs[0].from.is_none()
+}

@@ -1,0 +1,56 @@
+/// PURPOSE  Put each session's long runs on it, with the call that started each.
+/// WHY      A log keeps only its newest calls, so the call behind a background command is gone
+///          long before the command counts as long. It is looked up while the command is young
+///          and remembered until the command ends. Nothing extra is read for this.
+/// EFFECTS  none
+namespace lookout.reader
+
+priv const NS_PER_S: i64 = 1000000000
+// A command younger than this may have started after its session's log was read in this look,
+// and an older call still running would then be taken for it, and remembered.
+priv const SETTLED_S: u64 = 2
+// Met this young, a command's own call is still among the newest its log keeps.
+priv const YOUNG_S: u64 = 10
+
+/// A number is given out again, so the start time is part of the name.
+priv fn command_key(command: u64, start: u64) -> str { "$command:$start" }
+
+priv fn fill_long_runs(mut sessions: Vec<lookout.model.Session>, now_ns: i64, mut origins: std.Map<str, lookout.model.Origin>) {
+    // Only commands met in this look are carried over.
+    let kept = std.Map.new<str, lookout.model.Origin>()
+    for s in mut sessions {
+        let programs = s.programs.clone()
+        for p in programs {
+            if p.command == 0 || p.command_age_s < SETTLED_S { continue }
+            let key = command_key(p.command, p.command_start)
+            if kept.contains(key) { continue }
+            if origins.remove(key) is .Some(found) {
+                kept.insert(key, up_to_date(found, s.facts, s.helpers))
+            } else {
+                let started_ns = now_ns - p.command_age_s.to_i64() * NS_PER_S
+                if lookout.model.origin_of(started_ns, s.facts, s.helpers, p.command_age_s <= YOUNG_S) is .Some(found) { kept.insert(key, found) }
+            }
+        }
+        let runs = lookout.model.long_runs(programs)
+        for r in mut runs {
+            r.from = kept.get_cloned(command_key(r.command, r.start))
+        }
+        s.long_runs = runs
+    }
+    origins = kept
+}
+
+/// A call remembered while it ran may have finished since. Once its log has dropped it, what
+/// was known stays.
+priv fn up_to_date(o: lookout.model.Origin, facts: lookout.model.LogFacts, helpers: Vec<lookout.model.Helper>) -> lookout.model.Origin {
+    if o.deed.done { return o.clone() }
+    let deeds = facts.deeds.clone()
+    if !o.helper.is_empty() {
+        deeds = []
+        for h in helpers { if h.id == o.helper { deeds = h.facts.deeds.clone() } }
+    }
+    for d in deeds {
+        if d.call_id == o.deed.call_id { return lookout.model.Origin { helper: o.helper.clone(), deed: d.clone() } }
+    }
+    o.clone()
+}

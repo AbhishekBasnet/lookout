@@ -19,6 +19,10 @@ pub fn update(mut s: State, move msg: lookout.model.Msg) {
         .PressedBack => leave(mut s),
         .PressedKeepWarm => press_keep_warm(mut s),
         .KeptWarm { note } => keep_warm_done(mut s, note),
+        .PressedLongRun => press_long_run(mut s),
+        .PressedStopRun => press_stop_run(mut s),
+        .PressedLetRun => press_let_run(mut s),
+        .StoppedRun { note } => stop_run_done(mut s, note),
     }
 }
 
@@ -31,6 +35,7 @@ priv fn looked(mut s: State, move snap: lookout.model.Snapshot) {
     take_look(mut s, move fresh)
     settle_cursor(mut s)
     settle_page(mut s, gone)
+    settle_runs(mut s)
 }
 
 /// In the list a second click opens the page. On a session's page only the needs-you bar names

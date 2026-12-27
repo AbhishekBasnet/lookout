@@ -1,0 +1,249 @@
+namespace lookout.screen
+
+priv fn a_run(command: u64, name: str, age_s: u64) -> lookout.model.LongRun {
+    let deed = a_deed("run$command", 360, "Shell commands", "Running a command", [.Project, .Internet], true, .Ordinary, "")
+    lookout.model.LongRun { command, start: command * 10, name: name.clone(), age_s, from: .Some(lookout.model.Origin { helper: "", deed }) }
+}
+
+/// Garden, working, with one command that has run for 6 minutes.
+priv fn with_runs(move runs: Vec<lookout.model.LongRun>) -> lookout.model.Session {
+    let x = a_session(1, "Garden", .Working, [])
+    x.long_runs = move runs
+    x
+}
+
+priv fn running() -> State { started([with_runs([a_run(50, "python3 train.py", 360)])]) }
+
+priv fn asked(s: State) -> bool { s.notice is .AskRun { pid: _, command: _, start: _ } }
+
+priv fn looked_at(mut s: State, move sessions: Vec<lookout.model.Session>) { update(mut s, .Looked(a_snapshot(move sessions))) }
+
+/// All rows of the notice are on screen; it wraps, so single lines can't be searched for.
+priv fn says(s: State, words: str) -> bool {
+    let (now, _) = notice_words(s)
+    let text = screen_at(s, 80, 24)
+    for row in notice_rows(s, 80) { if !shows(text, text_of(row)) { return false } }
+    shows(now, words)
+}
+
+test "the list warns at 80 and 160 columns, and the footer keeps its keys" {
+    let s = running()
+    for (cols, rows) in [(80u16, 24u16), (160u16, 50u16)] {
+        let text = screen_at(s, cols, rows)
+        assert shows(text, "python3 train.py in Garden has run for 6 min. Press S to look.")
+        assert shows(text, "→ See more") && shows(text, "? Help") && shows(text, "Q Quit")
+    }
+    assert shows(screen_at(s, 160, 50), "S Long run")
+    assert columns_of("◷") == 1
+}
+
+test "s opens the page, asks and shows the entry; esc goes back" {
+    let s = running()
+    key(mut s, 's')
+    assert asked(s) && take_order(mut s) is .None
+    assert s.page is .Session { pid: 1 }
+    for (cols, rows) in [(80u16, 24u16), (160u16, 50u16)] {
+        key(mut s, terminal.KEY_ESCAPE)
+        on_key(mut s, terminal.Event.Resize { cols: cols.to_u32(), rows: rows.to_u32(), width: 0, height: 0, inband: false })
+        key(mut s, 'S')
+        let text = screen_at(s, cols, rows)
+        assert shows(text, "Stop python3 train.py?") && shows(text, "◷ python3 train.py")
+        assert shows(text, "X Stop it") && shows(text, "C Let it continue") && shows(text, "Esc Decide later")
+        assert !shows(text, "S Next one")
+    }
+    assert says(s, "Stopping can leave work half done.")
+    key(mut s, terminal.KEY_ESCAPE)
+    assert !asked(s) && s.page is .Sessions
+}
+
+test "x orders exactly that run, once" {
+    let s = running()
+    key(mut s, 's')
+    key(mut s, 'x')
+    assert take_order(mut s) is .Some(.StopRun { pid: 1, command: 50, start: 500 })
+    assert says(s, "Stopping it…")
+    key(mut s, 'x')
+    key(mut s, 's')
+    key(mut s, 'x')
+    assert take_order(mut s) is .None && !asked(s)
+}
+
+test "x and c without a question do nothing" {
+    let s = running()
+    key(mut s, 'x')
+    key(mut s, 'c')
+    update(mut s, .PressedStopRun)
+    update(mut s, .PressedLetRun)
+    assert take_order(mut s) is .None && s.let_run.is_empty() && s.notice is .Nothing
+}
+
+test "held keys do nothing" {
+    let s = running()
+    on_key(mut s, terminal.Event.Key { code: 's', mods: 0, kind: terminal.KEY_REPEAT })
+    assert !asked(s)
+    key(mut s, 's')
+    let codes: Vec<u32> = ['x', 'c']
+    for code in codes { on_key(mut s, terminal.Event.Key { code, mods: 0, kind: terminal.KEY_REPEAT }) }
+    assert asked(s) && take_order(mut s) is .None
+}
+
+test "no long run is stopped from a window too small to read it" {
+    let s = running()
+    key(mut s, 's')
+    on_key(mut s, terminal.Event.Resize { cols: 20, rows: 5, width: 0, height: 0, inband: false })
+    key(mut s, 'x')
+    key(mut s, 'c')
+    assert take_order(mut s) is .None && s.let_run.is_empty()
+}
+
+test "c silences it over new looks, until the number has another start" {
+    let s = running()
+    key(mut s, 's')
+    key(mut s, 'c')
+    assert says(s, "won't ask about it again")
+    assert shows(screen_at(s, 160, 50), "You let it run.") && !shows(screen_at(s, 160, 50), "[ S Stop")
+    looked_at(mut s, [with_runs([a_run(50, "python3 train.py", 420)])])
+    key(mut s, terminal.KEY_ESCAPE)
+    assert !shows(screen_at(s, 160, 50), "Press S") && !shows(screen_at(s, 160, 50), "S Long run")
+    key(mut s, 's')
+    assert !asked(s)
+    let again = a_run(50, "python3 train.py", 300)
+    again.start = 9999
+    looked_at(mut s, [with_runs([again])])
+    assert shows(screen_at(s, 160, 50), "has run for 5 min. Press S")
+}
+
+test "a run that ended is forgotten, and so is the question about it" {
+    let s = running()
+    key(mut s, 's')
+    key(mut s, 'c')
+    looked_at(mut s, [with_runs([])])
+    assert s.let_run.is_empty()
+    looked_at(mut s, [with_runs([a_run(50, "python3 train.py", 360)])])
+    key(mut s, 's')
+    assert asked(s)
+    looked_at(mut s, [with_runs([])])
+    assert s.notice is .Nothing
+    key(mut s, 'x')
+    assert take_order(mut s) is .None
+}
+
+test "s again goes to the next run over all sessions and wraps round" {
+    let shop = a_session(2, "Shop", .Working, [])
+    shop.long_runs = [a_run(70, "make all", 900)]
+    let s = started([with_runs([a_run(50, "python3 train.py", 360)]), shop])
+    key(mut s, 's')
+    assert s.notice is .AskRun { pid: 2, command: 70, start: 700 }
+    assert shows(screen_at(s, 160, 50), "S Next one")
+    key(mut s, 's')
+    assert s.notice is .AskRun { pid: 1, command: 50, start: 500 } && s.page is .Session { pid: 1 }
+    key(mut s, 's')
+    assert s.notice is .AskRun { pid: 2, command: 70, start: 700 }
+}
+
+test "on a session's page s asks about its own run" {
+    let shop = a_session(2, "Shop", .Working, [])
+    shop.long_runs = [a_run(70, "make all", 900)]
+    let s = started([with_runs([a_run(50, "python3 train.py", 360)]), shop])
+    update(mut s, .PickSession { pid: 1 })
+    key(mut s, terminal.KEY_RIGHT)
+    assert says(s, "python3 train.py in Garden")
+    key(mut s, 's')
+    assert s.notice is .AskRun { pid: 1, command: 50, start: 500 }
+}
+
+test "both answers are shown, also with names hidden" {
+    let s = running()
+    key(mut s, 's')
+    key(mut s, 'x')
+    update(mut s, .StoppedRun(""))
+    assert says(s, "Stopped. Claude will see that the command ended.")
+    key(mut s, 'h')
+    update(mut s, .StoppedRun("It had already ended."))
+    assert says(s, "It had already ended.")
+}
+
+test "h hides the name and what was asked" {
+    let run = a_run(50, "python3 zzsecret.py", 360)
+    let deed = a_deed("d", 360, "Python script", "Running zzsecret.py", [.Project], true, .Ordinary, "")
+    run.from = .Some(lookout.model.Origin { helper: "h1", deed })
+    let x = with_runs([run])
+    x.helpers = [a_helper("h1", "zzjob", .Working, "Reading", false)]
+    let s = started([x])
+    key(mut s, 's')
+    key(mut s, 'd')
+    assert shows(screen_at(s, 160, 50), "zzjob · Running zzsecret.py")
+    key(mut s, 'h')
+    let text = screen_at(s, 160, 50)
+    assert shows(text, "Stop this program? It has run for 6 min.") && !shows(text, "Stop A program")
+    assert !shows(text, "zz") && shows(text, "◷ A program") && shows(text, "Helper 1 · Running a command")
+}
+
+test "control characters in the name never reach the terminal" {
+    let s = started([with_runs([a_run(50, "evil\x1b]52;c;x\x07\u{202e}name", 360)])])
+    for round in 0..2 {
+        let app = tui.TestApp.new<lookout.model.Msg>(160, 50)
+        app.draw { mut v => draw(s, mut v) }
+        for i in 0..50u64 { assert !terminal.has_term_hazard(app.row(i)) }
+        assert !shows(app.ansi_str(), "]52;")
+        if round == 0 { key(mut s, 's') }
+    }
+}
+
+test "a dangerous origin says so, and an unknown one is said to be unknown" {
+    let run = a_run(50, "rm", 360)
+    let deed = a_deed("d", 360, "Shell commands", "Deleting files", [], true, .Dangerous, "deletes a whole folder")
+    run.from = .Some(lookout.model.Origin { helper: "", deed })
+    let lost = a_run(60, "node", 300)
+    lost.from = .None
+    let s = started([with_runs([run, lost])])
+    key(mut s, 's')
+    let text = screen_at(s, 160, 80)
+    assert shows(text, "▲ Dangerous  deletes a whole folder") && shows(text, "Nothing outside itself was spotted.")
+    assert shows(text, "I can't tell which request started it.") && shows(text, "Main session · Deleting files")
+}
+
+test "every row of the section fits, also narrow" {
+    let run = a_run(50, "a-very-long-program-name-that-goes-on python3 and-its-script.py", 90000)
+    let deed = a_deed("d", 360, "Shell commands", "Running a command with a long name indeed", [.Project, .YourFiles, .Internet, .Programs, .Software, .System, .Admin, .Hardware], true, .Careful, "reaches outside the project and is hard to undo afterwards")
+    run.from = .Some(lookout.model.Origin { helper: "gone", deed })
+    let s = started([with_runs([run])])
+    for width in [30u64, 76, 150] {
+        let lines = long_run_section(s, sessions_of(s)[0], width)
+        assert lines.len() > 5
+        for l in lines { assert spans_width(l.spans) <= width }
+    }
+}
+
+test "the section says the match can be wrong only when something was matched" {
+    let lost = a_run(60, "node", 300)
+    lost.from = .None
+    for (run, matched) in [(a_run(50, "make", 360), true), (lost, false)] {
+        let s = started([with_runs([run.clone()])])
+        let said = ""
+        for l in long_run_section(s, sessions_of(s)[0], 200) { said.push(text_of(l)) }
+        assert shows(said, "It may be meant to take this long.")
+        assert shows(said, "Matched by time with the commands in Claude's log, so it can be wrong.") == matched
+        assert !shows(said, "Judged from")
+    }
+}
+
+test "the browser tab warning comes first" {
+    let x = with_runs([a_run(50, "python3 train.py", 360)])
+    x.warnings = [lookout.model.TabWarning { tab: 1, first: "a", second: "b", at_ns: NOW_NS, no_tab: false }]
+    let s = started([x])
+    let text = screen_at(s, 160, 50)
+    assert shows(text, "one browser tab") && !shows(text, "has run for")
+}
+
+test "clicks work like the keys" {
+    let s = running()
+    update(mut s, .PressedLongRun)
+    assert asked(s) && s.page is .Session { pid: 1 }
+    update(mut s, .PressedLetRun)
+    assert s.notice is .RunLeft
+    let other = running()
+    update(mut other, .PressedLongRun)
+    update(mut other, .PressedStopRun)
+    assert take_order(mut other) is .Some(.StopRun { pid: 1, command: 50, start: 500 })
+}

@@ -1,0 +1,157 @@
+/// PURPOSE  A command that has run for a long time: the warning, the question and its answers.
+/// WHY      The person decides, so all that helps them decide is worded in one place.
+/// RULES    Two presses: S only asks, X stops. Never by itself. Running long is not a fault.
+/// EFFECTS  none (action/ does the stopping)
+namespace lookout.screen
+
+priv fn is_let_go(s: State, r: lookout.model.LongRun) -> bool {
+    s.let_run.contains(LetRun { command: r.command, start: r.start })
+}
+
+/// Longest running first, as the reader gives them.
+priv fn open_runs(s: State, x: lookout.model.Session) -> Vec<Run> {
+    let out: Vec<Run> = []
+    for r in x.long_runs { if !is_let_go(s, r) { out.push(Run { pid: x.pid, command: r.command, start: r.start }) } }
+    out
+}
+
+priv fn find_run(s: State, run: Run) -> Option<view lookout.model.LongRun> {
+    if s.shown is .Some(snap) {
+        for x in snap.sessions {
+            if x.pid != run.pid { continue }
+            for r in x.long_runs { if r.command == run.command && r.start == run.start { return .Some(r) } }
+        }
+    }
+    .None
+}
+
+priv fn run_age(s: State, run: Run) -> u64 { if find_run(s, run) is .Some(r) { r.age_s } else { 0 } }
+
+/// Over all sessions, longest first: an order that stays put when the list is sorted anew.
+priv fn every_open_run(s: State) -> Vec<Run> {
+    let out: Vec<Run> = []
+    for x in sessions_of(s) { for run in open_runs(s, x) { out.push(run) } }
+    out.sort_by { a, b => run_age(s, b).cmp(run_age(s, a)).then(a.pid.cmp(b.pid)).then(a.command.cmp(b.command)) }
+    out
+}
+
+/// The one the warning names and S asks about: on a session's own pages its longest.
+priv fn first_run(s: State) -> Option<Run> {
+    let here = match s.page { .Session { pid } => pid, .Helper { pid, id: _ } => pid, .Sessions => 0, .Browser => 0, .Help => 0, .Closed => 0 }
+    let runs = every_open_run(s)
+    for run in runs { if run.pid == here { return .Some(run) } }
+    if runs.is_empty() { .None } else { .Some(runs[0]) }
+}
+
+/// Whether the question is on screen. Other sentences take its place while something is ordered,
+/// and then nothing may be answered.
+priv fn run_asked(s: State) -> bool {
+    if s.jump is .Pending { pid: _ } || s.warming is .Some(_) || s.stopping is .Some(_) { return false }
+    s.notice is .AskRun { pid: _, command: _, start: _ }
+}
+
+priv fn asked_run(s: State) -> Option<Run> {
+    if !run_asked(s) { return .None }
+    if s.notice is .AskRun { pid, command, start } { .Some(Run { pid, command, start }) } else { .None }
+}
+
+priv fn press_long_run(mut s: State) {
+    if s.stopping is .Some(_) || s.warming is .Some(_) || s.jump is .Pending { pid: _ } { return }
+    if s.columns < MIN_COLUMNS || s.rows < MIN_ROWS { return }
+    let next = first_run(s)
+    if asked_run(s) is .Some(now) {
+        let runs = every_open_run(s)
+        for i in 0..runs.len() { if runs[i] == now { next = .Some(runs[(i + 1) % runs.len()]) } }
+    }
+    let .Some(run) = next else { return }
+    if !(s.page is .Session { pid: open } && open == run.pid) {
+        select_session(mut s, run.pid)
+        go_to(mut s, .Session { pid: run.pid })
+    }
+    s.notice = .AskRun { pid: run.pid, command: run.command, start: run.start }
+    show_run(mut s, run)
+}
+
+/// Scrolls to the run asked about, which is otherwise below the fold in a narrow window.
+priv fn show_run(mut s: State, run: Run) {
+    let .Some(x) = find_session(s, run.pid) else { return }
+    let wanted = 0u64
+    for other in open_runs(s, x) {
+        if other == run { break }
+        wanted += 1
+    }
+    let height = body_rows(s, s.columns, s.rows)
+    prepare(mut s, s.columns, s.rows)
+    let count = s.built.panes.len()
+    for i in 0..count {
+        let seen = 0u64
+        let found: Option<u64> = .None
+        for at in 0..s.built.panes[i].lines.len() {
+            // The first row of each open entry, not the button under it.
+            let l = s.built.panes[i].lines[at].clone()
+            if !(l.tap is .LongRun) || !l.spans[0].text.starts_with("◷") { continue }
+            if seen == wanted { found = .Some(at) }
+            seen += 1
+        }
+        let .Some(at) = found else { continue }
+        // One row above it, for the heading.
+        let target = std.num.min(at - std.num.min(at, 1), scroll_limit(s.built.panes[i].lines.len(), height))
+        set_scroll(mut s, i, target)
+        if count > 1 { light(mut s, i) }
+    }
+}
+
+priv fn press_stop_run(mut s: State) {
+    if s.columns < MIN_COLUMNS || s.rows < MIN_ROWS { return }
+    let .Some(run) = asked_run(s) else { return }
+    if find_run(s, run) is .None { return }
+    s.notice = .Nothing
+    s.stopping = .Some(run)
+    s.order = .Some(lookout.model.Order.StopRun { pid: run.pid, command: run.command, start: run.start })
+}
+
+priv fn press_let_run(mut s: State) {
+    if s.columns < MIN_COLUMNS || s.rows < MIN_ROWS { return }
+    let .Some(run) = asked_run(s) else { return }
+    s.let_run.push(LetRun { command: run.command, start: run.start })
+    s.notice = .RunLeft
+    forget_built(mut s)
+}
+
+priv fn stop_run_done(mut s: State, note: str) {
+    s.stopping = .None
+    let text = clean_text(note)
+    s.notice = if text.is_empty() { Notice.RunStopped } else { Notice.StopFailed { text } }
+}
+
+/// After a new look: forget the runs that ended, and the question about one.
+priv fn settle_runs(mut s: State) {
+    let kept: Vec<LetRun> = []
+    for held in s.let_run {
+        for x in sessions_of(s) {
+            let there = false
+            for r in x.long_runs { if r.command == held.command && r.start == held.start { there = true } }
+            if there {
+                kept.push(held)
+                break
+            }
+        }
+    }
+    s.let_run = move kept
+    if s.notice is .AskRun { pid, command, start } && find_run(s, Run { pid, command, start }) is .None {
+        s.notice = .Nothing
+    }
+}
+
+priv fn long_run_words(s: State) -> (str, tui.Color) {
+    let .Some(run) = first_run(s) else { return ("", faint_ink()) }
+    let .Some(r) = find_run(s, run) else { return ("", faint_ink()) }
+    ("${shorten_name(r.name, 32)} in ${session_name(s, run.pid)} has run for ${lookout.model.age_words(r.age_s)}. Press S to look.", press_ink())
+}
+
+priv fn ask_run_words(s: State, run: Run) -> (str, tui.Color) {
+    let .Some(r) = find_run(s, run) else { return ("That command has ended.", faint_ink()) }
+    // Hidden, the name is "A program", which reads wrongly after "Stop".
+    let what = match s.privacy { .Open => shorten_name(r.name, 32), .Hidden => "this program" }
+    ("Stop $what? It has run for ${lookout.model.age_words(r.age_s)}. Stopping can leave work half done. X Stop it, C Let it continue, Esc Decide later.", press_ink())
+}

@@ -25,6 +25,9 @@ priv fn programs_of(pid: u64, mut cache: PortCache) -> Vec<lookout.model.Program
             name: f.name.clone(),
             age_s: age_s(uptime, f.start),
             memory_kb: memory_kb(f.pid),
+            command: f.command,
+            command_start: f.command_start,
+            command_age_s: age_s(uptime, f.command_start),
         })
     }
     out

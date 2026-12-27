@@ -1,0 +1,85 @@
+namespace lookout.model
+
+priv const S: i64 = 1000000000
+priv const STARTED: i64 = 1000000000000
+
+priv fn program(command: u64, name: str, age: u64) -> Program {
+    Program { pid: command + 1, name: name.clone(), age_s: age, command, command_start: command * 10, command_age_s: age }
+}
+
+priv fn deed(id: str, before_s: i64, done: bool) -> Deed {
+    let reach = Reach { kind: "Shell commands", layers: [], changes: false, risk: .Ordinary, why: "" }
+    Deed { call_id: id.clone(), at_ns: STARTED - before_s * S, say: Phrase { plain: "Running", full: "" }, reach, done }
+}
+
+priv fn found(deeds: Vec<Deed>) -> str {
+    match origin_of(STARTED, LogFacts { deeds: deeds.clone() }, [], true) {
+        .Some(o) => o.deed.call_id.clone(),
+        .None => "",
+    }
+}
+
+test "a command is long from five minutes on" {
+    assert long_runs([program(5, "sleep", 299)]).is_empty()
+    let runs = long_runs([program(5, "sleep", 300)])
+    assert runs.len() == 1
+    assert runs[0].command == 5
+    assert runs[0].start == 50
+    assert runs[0].age_s == 300
+    assert runs[0].from.is_none()
+}
+
+test "a server or another claude anywhere in a command leaves it out" {
+    let server = program(5, "node", 900)
+    server.ports = [3000u64]
+    assert long_runs([program(5, "npm run dev", 900), server]).is_empty()
+    assert long_runs([program(6, "make", 900), program(6, "claude", 900)]).is_empty()
+}
+
+test "one command counts once under its outer name, longest first, and no command is ignored" {
+    let runs = long_runs([program(9, "make", 400), program(0, "stray", 999), program(7, "b", 800), program(9, "cc", 400), program(3, "a", 400)])
+    assert runs.len() == 3
+    assert runs[0].name == "b"
+    assert runs[1].name == "a"
+    assert runs[2].name == "make"
+}
+
+test "the one call just before a command started it" {
+    assert found([deed("old", 60, false), deed("near", 1, true)]) == "near"
+    assert found([deed("edge", -2, true)]) == "edge"
+    assert found([deed("later", -3, false)]) == ""
+}
+
+test "of several near calls only a single running one is taken" {
+    assert found([deed("a", 1, true), deed("b", 2, false)]) == "b"
+    assert found([deed("a", 1, true), deed("b", 2, true)]) == ""
+    assert found([deed("a", 1, false), deed("b", 2, false)]) == ""
+    // A running call further back does not replace the near ones.
+    assert found([deed("old", 60, false), deed("a", 1, true), deed("b", 2, true)]) == ""
+}
+
+test "a command that waited for an ok belongs to the only call still running" {
+    assert found([deed("done", 90, true), deed("waited", 60, false)]) == "waited"
+    assert found([deed("done", 60, true)]) == ""
+    assert found([deed("a", 90, false), deed("b", 60, false)]) == ""
+}
+
+test "refused calls and other tools never count, and a helper's call is named after it" {
+    let refused = deed("no", 1, false)
+    refused.refusal = .ByPerson
+    let read = deed("read", 1, false)
+    read.reach.kind = ""
+    assert found([refused, read.clone()]) == ""
+    let helper = Helper { id: "agent-a", kind: "", job: "", state: .Working, age_s: 0, facts: LogFacts { deeds: [deed("h", 1, false)] } }
+    let o = origin_of(STARTED, LogFacts { deeds: [read] }, [helper], true) ?? Origin { helper: "", deed: deed("none", 0, true) }
+    assert o.helper == "agent-a"
+    assert o.deed.call_id == "h"
+}
+
+test "met late, a call far from the start is not taken just because it still runs" {
+    let facts = LogFacts { deeds: [deed("waited", 60, false)] }
+    assert origin_of(STARTED, facts, [], false).is_none()
+    // Close calls are told apart as before.
+    let near = LogFacts { deeds: [deed("a", 1, true), deed("b", 2, false)] }
+    assert origin_of(STARTED, near, [], false).is_some()
+}

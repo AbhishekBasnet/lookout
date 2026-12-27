@@ -62,9 +62,21 @@ priv fn hints_of(s: State, width: u64) -> Vec<Hint> {
     }
     if others_waiting(s) { out.push(hint("N", "Needs you", .Session { pid: needy(s)[0] })) }
     if !(s.page is .Help) { out.push(hint("?", "Help", .Tab { index: 2 })) }
+    let asked = run_asked(s)
+    // After N and ?, which must stay in sight at 80 columns.
+    if !asked && !every_open_run(s).is_empty() { out.push(hint("S", "Long run", .LongRun)) }
     if !(s.page is .Browser) { out.push(hint("B", "Browser", .Tab { index: 1 })) }
     out.push(hide_hint(s))
     out.push(hint("D", if is_technical(s) { "Details off" } else { "Details" }, .Nothing))
+    if asked { answer_hints(s, move out) } else { out }
+}
+
+/// The answers come first while a long run is asked about. Esc is among them, so the usual
+/// "Back" is left out.
+priv fn answer_hints(s: State, move rest: Vec<Hint>) -> Vec<Hint> {
+    let out: Vec<Hint> = [hint("X", "Stop it", .StopRun), hint("C", "Let it continue", .LetRun), hint("Esc", "Decide later", .Back)]
+    if every_open_run(s).len() > 1 { out.push(hint("S", "Next one", .LongRun)) }
+    for h in move rest { if h.keys != "Esc" { out.push(move h) } }
     out
 }
 

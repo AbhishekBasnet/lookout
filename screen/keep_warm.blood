@@ -26,7 +26,8 @@ priv fn keep_warm_rows(x: lookout.model.Session, now_ns: i64, width: u64) -> Vec
 
 /// The first press asks, the second one orders it.
 priv fn press_keep_warm(mut s: State) {
-    if s.warming is .Some(_) || s.jump is .Pending { pid: _ } { return }
+    // While a command is being stopped the question would be hidden behind that sentence.
+    if s.warming is .Some(_) || s.stopping is .Some(_) || s.jump is .Pending { pid: _ } { return }
     // Nothing may be ordered that the person can't read.
     if s.columns < MIN_COLUMNS || s.rows < MIN_ROWS { return }
     let .Some(pid) = jump_target(s) else { return }

@@ -6,6 +6,7 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
 
 A terminal app that shows a non-technical person which Claude Code sessions are running, what their
 helpers (subagents) are doing, which one needs them, what they reach, run and open on the computer,
+which commands have run for a long time,
 and possible browser tab clashes.
 Pure Blood: the only dependency is Blood's own `tui` package. Run it with `blood run`.
 
@@ -55,7 +56,7 @@ needs a real terminal and runs from any folder.
 ~/.claude files ──> reader/ ──> Snapshot ──> screen/ ──> terminal
 /proc ──────────────┘                          │ Order
                                                v
-                                            action/ ──> tmux
+                                            action/ ──> tmux, kill
 ```
 
 `main.blood` connects the arrows; `watch.blood` is the background task that looks once a second.
@@ -72,7 +73,7 @@ The split is by *reason to change*, so one kind of change touches one folder.
 |---|---|---|---|
 | `model/` | shared types and judgement rules | testable without a computer to look at | none |
 | `reader/` | Claude's files and running programs to `model` types | Claude's private format can change; only this folder knows it | reads files and `/proc` |
-| `action/` | jump to a session, type the keep-warm message | the only code that affects anything outside the app, so the only risky code | runs tmux |
+| `action/` | jump to a session, type the keep-warm message, stop a long-running command | the only code that affects anything outside the app, so the only risky code | runs tmux and kill; reads `/proc` |
 | `screen/` | `model` types to what you see | looks change often and can't break the data | none |
 
 ## Where to go
@@ -105,6 +106,12 @@ The split is by *reason to change*, so one kind of change touches one folder.
 | the list of files over a whole log | `reader/visits.blood` |
 | programs running now | `reader/programs/programs.blood`, `programs/tree.blood` (which count), `programs/name.blood` (what is shown), `programs/ports.blood`, `programs/cache.blood` (how often ports are read) |
 | whether a session's program is still the same one | `reader/process.blood` |
+| when a command counts as a long run, and which call started it | `model/long_run.blood` |
+| remembering that call | `reader/programs/origins.blood` |
+| every process of one command | `reader/programs/command.blood` |
+| stopping a command, and every check before it | `action/stop_run.blood` |
+| the long-run warning, question and answers | `screen/long_run.blood` |
+| the long-run section of a session's page | `screen/long_run_section.blood` |
 | how everything is joined into one Snapshot | `reader/look.blood` |
 | how a helper is put together, or browser use is gathered | `reader/helpers.blood`, `reader/browser_use.blood` and `reader/warnings.blood` |
 | whether a jump is safe, and which tmux screen moves | `action/plan.blood` |
@@ -163,6 +170,8 @@ All in `screen/`, all taking plain values; each doc comment has an example. Use 
 - Enter always goes to the session in its own terminal, whatever is highlighted. It never opens a page, so
   nobody has to wonder what it will do. On the browser, help and "has closed" pages it does nothing.
 - The footer always shows how to open a session's page, at 80 columns too.
+- S opens the page of a long-running command's session and asks about it; S again asks about the next. X stops
+  it, C lets it continue, Esc decides later. X and C do nothing unless the question is on screen.
 - A session that closes while its page is open says so. The page never moves to another session by itself.
 
 ## Rules of the look
@@ -186,7 +195,10 @@ All in `screen/`, all taking plain values; each doc comment has an example. Use 
 - Never say "safe": Ordinary only means nothing was spotted.
 - `Reach.kind` and `why` are fixed words of ours, never anything from the command.
 - A refused command never ran: never word it as if it did.
-- A program's arguments are never shown, only its name and script file name. Lookout never stops a program.
+- A program's arguments are never shown, only its name and script file name.
+- Lookout stops only a command that a Claude session started, only after the person pressed X on the question,
+  with its number and start time checked right before. Never by itself, never a session or another Claude.
+- A long run is not a fault: it has no amber or red, and is never called stuck.
 - Two agents changing one file is only "may": only the newest time is known.
 - Never show raw commands, web addresses or search text unless details are switched on.
 - All text from files is untrusted: control characters must not reach the terminal.
@@ -255,7 +267,11 @@ All in `screen/`, all taking plain values; each doc comment has an example. Use 
 - Only the newest 12 calls and 12 risky ones are kept for each agent.
 - A background command reads as done while it may still be running.
 - Running programs need `/proc` (Linux). One that detached itself (`nohup`, `setsid`) is not found, nor
-  are ports inside a sandbox.
+  are ports inside a sandbox. So it gets no long-run warning either.
+- Which call started a long run is matched by time and can be wrong; the page says so. It is not known when
+  several commands started at about the same moment, or when Lookout was opened after the call was forgotten
+  (only the newest 12 calls are kept).
+- What the person chose for a long run is kept in memory only, so quitting Lookout forgets it.
 - The version checks see only open sessions. If a change hides a log's version, every check says "not seen yet", and
   the Help page says what that may mean. Release notes are picked by keywords and can miss a change.
 - Keep warm knows Claude's message box by its look (`❯` between two lines). If a new version draws it differently, it

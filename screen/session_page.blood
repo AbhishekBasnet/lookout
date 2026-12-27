@@ -93,6 +93,7 @@ priv fn work_lines(s: State, x: lookout.model.Session, rows: u64, width: u64) ->
     let calls = calls_of(s, x)
     let out = risky_section(s, x, calls, width)
     append(mut out, error_runs(x, width))
+    append(mut out, long_run_section(s, x, width))
     append(mut out, programs_section(x, width))
     append(mut out, helper_section(s, x, width))
     append(mut out, reach_section(s, x, calls, width))

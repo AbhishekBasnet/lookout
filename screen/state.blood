@@ -44,6 +44,10 @@ pub struct State {
     priv jump: Jump,
     /// The session a keep-warm message was ordered for, until the answer arrives.
     priv warming: Option<u64>,
+    /// The long runs the person let go on; nothing more is asked about them while they run.
+    priv let_run: Vec<LetRun>,
+    /// The command a stop was ordered for, until the answer arrives.
+    priv stopping: Option<Run>,
     priv notice: Notice,
     priv order: Option<lookout.model.Order>,
     /// Counts looks, to animate working glyphs without a timer.
@@ -54,6 +58,13 @@ pub struct State {
     /// size at startup, and `draw` only reads the state, so it leaves it here.
     priv drawn: std.sync.Atomic<u64>,
 }
+
+/// Which long run is meant. `command` and `start` name it; `pid` is its session.
+@derive(Copy, Eq)
+priv struct Run { pid: u64, command: u64, start: u64 }
+
+@derive(Copy, Eq)
+priv struct LetRun { command: u64, start: u64 }
 
 @derive(Copy)
 priv enum Wording { Plain, Technical }
@@ -88,6 +99,13 @@ priv enum Notice {
     WarmSent { pid: u64 },
     /// A sentence from action/ about a message that wasn't typed.
     WarmRefused { text: str },
+    /// Whether to stop a long run; waiting for X or C.
+    AskRun { pid: u64, command: u64, start: u64 },
+    RunStopped,
+    /// The person let it go on.
+    RunLeft,
+    /// A sentence from action/ about a command that wasn't stopped.
+    StopFailed { text: str },
 }
 
 /// `own_pane` "" means Lookout is not running inside tmux.
@@ -114,6 +132,8 @@ pub fn State.new(own_pane: str) -> State {
         privacy: .Open,
         jump: .Idle,
         warming: .None,
+        let_run: [],
+        stopping: .None,
         notice: .Nothing,
         order: .None,
         beat: 0,

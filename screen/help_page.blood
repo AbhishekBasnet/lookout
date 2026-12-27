@@ -31,6 +31,7 @@ priv fn reach_help(width: u64) -> Vec<Line> {
         "What it reaches lists the parts of the computer, from everyday to deepest. ■ means something was changed, ▣ that it may have been, □ that it was only looked at.",
         "Files and folders: every one named in the log. ✕ means deleted. A file changed by two agents is marked, as one may overwrite the other.",
         "Open on your computer now: programs the session started that are still running.",
+        "A command that has run for 5 minutes or more is pointed out. Servers aren't counted as long runs, as they are meant to stay on.",
         "All this is judged from the commands Claude's log shows. Lookout can't see inside scripts. Press D for the exact commands.",
     ] { append(mut out, wrapped(said, text_ink(), 0, width)) }
     out.push(blank())
@@ -73,6 +74,7 @@ priv fn help_lines(width: u64) -> Vec<Line> {
         ("F", "On a session's page: jump to Files and folders, and back to the top."),
         ("N", "Show who needs you, then the next one."),
         ("W", "Keep a resting session's conversation warm: sends Claude one short message, after asking you."),
+        ("S", "A command running for 5 minutes or more: see what it is, then stop it or let it run."),
         ("B", "Browser page."),
         ("D", "Technical details on or off."),
         ("H", "Hide names, folders, jobs, file names and what was said."),
@@ -86,6 +88,6 @@ priv fn help_lines(width: u64) -> Vec<Line> {
     append(mut out, spend_help(width))
     out.push(section("Good to know", "", width))
     append(mut out, wrapped("The small bars show how much was done in each of the last 10 minutes. An action is one thing Claude did, such as reading a file.", text_ink(), 0, width))
-    append(mut out, wrapped("Lookout only looks, unless you press Keep warm. It never answers or approves anything for you.", text_ink(), 0, width))
+    append(mut out, wrapped("Lookout only looks, unless you press Keep warm or tell it to stop a command. It never answers or approves anything for you.", text_ink(), 0, width))
     out
 }

@@ -152,6 +152,14 @@ priv fn carry_out(home: str, own_pane: str, order: lookout.model.Order, started:
             }
             let _ = waker.wake()
         },
+        .StopRun { pid, command, start } => {
+            let note = lookout.action.stop_run(pid, started.get_cloned(pid) ?? "", command, start)
+            match screen.send(.StoppedRun { note }) {
+                .Ok(_) => {},
+                .Err(_) => { return false },
+            }
+            let _ = waker.wake()
+        },
     }
     true
 }

@@ -8,7 +8,7 @@ namespace lookout.screen
 priv struct Span { text: str, ink: tui.Color, bold: bool, back: tui.Color = tui.Color {} }
 
 /// What a click on a row or hint does.
-priv enum Tap { Nothing, Session { pid: u64 }, Helper { id: str }, Tab { index: u64 }, Jump, Open, Back, KeepWarm }
+priv enum Tap { Nothing, Session { pid: u64 }, Helper { id: str }, Tab { index: u64 }, Jump, Open, Back, KeepWarm, LongRun, StopRun, LetRun }
 
 /// What kind of row this is, which decides its background and how the list scrolls.
 ///   Plain     sits on the page

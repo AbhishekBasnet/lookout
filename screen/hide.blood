@@ -83,6 +83,15 @@ priv fn hide_session(mut x: lookout.model.Session, rank: u64) {
     x.folder = "a folder"
     hide_paths(mut x)
     for i in 0..x.programs.len() { x.programs[i].name = "A program" }
+    for i in 0..x.long_runs.len() {
+        x.long_runs[i].name = "A program"
+        // The helper's id stays: its job is hidden where the helper is.
+        if std.mem.replace(mut x.long_runs[i].from, .None) is .Some(from) {
+            let origin = from.clone()
+            hide_deed(mut origin.deed)
+            x.long_runs[i].from = .Some(origin)
+        }
+    }
     hide_facts(mut x.facts)
     for i in 0..x.facts.tab_uses.len() { x.facts.tab_uses[i].who = hidden_who(named, x.facts.tab_uses[i].who) }
     for i in 0..x.helpers.len() {

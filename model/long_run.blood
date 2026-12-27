@@ -1,0 +1,69 @@
+/// PURPOSE  Decide which commands have run for a long time, and which tool call started each.
+/// WHY      A forgotten or endless script is easy to miss. One command counts once, however many
+///          programs it started.
+/// RULES    Running long is not a fault. A command that accepts connections is a server and is
+///          meant to stay on; another Claude is not a script. An uncertain origin is no origin.
+///          A log does not say which process a call started, so it is matched by time.
+/// EFFECTS  none
+namespace lookout.model
+
+pub const LONG_RUN_S: u64 = 300
+
+// Claude starts an allowed command right after writing the call, so one this close is the likely one.
+priv const NEAR_NS: i64 = 10000000000
+// A start time is worked out from whole seconds, so it can seem to come before its own call.
+priv const EARLY_NS: i64 = 2000000000
+
+/// Longest running first; `from` is left empty.
+pub fn long_runs(programs: Vec<Program>) -> Vec<LongRun> {
+    let out: Vec<LongRun> = []
+    for p in programs {
+        if p.command == 0 || p.command_age_s < LONG_RUN_S || is_left_out(programs, p) { continue }
+        let listed = false
+        for r in out { if r.command == p.command && r.start == p.command_start { listed = true } }
+        // The list is sorted by start, so the first met is the outermost.
+        if !listed { out.push(LongRun { command: p.command, start: p.command_start, name: p.name.clone(), age_s: p.command_age_s }) }
+    }
+    out.sort_by { a, b => b.age_s.cmp(a.age_s).then(a.command.cmp(b.command)) }
+    out
+}
+
+/// One server or Claude anywhere in a command rules out all of it.
+priv fn is_left_out(programs: Vec<Program>, of: Program) -> bool {
+    for p in programs {
+        if p.command != of.command || p.command_start != of.command_start { continue }
+        if !p.ports.is_empty() || p.name == "claude" { return true }
+    }
+    false
+}
+
+/// The call that started a command at `started_ns`, or none when that isn't clear. `young`:
+/// whether Lookout has met the command within its first seconds, so that the call of one that
+/// waited for an OK must still be in the log.
+pub fn origin_of(started_ns: i64, facts: LogFacts, helpers: Vec<Helper>, young: bool) -> Option<Origin> {
+    let calls: Vec<Origin> = []
+    add_commands("", facts, started_ns, mut calls)
+    for h in helpers { add_commands(h.id, h.facts, started_ns, mut calls) }
+    let near: Vec<Origin> = []
+    for c in calls { if started_ns - c.deed.at_ns <= NEAR_NS { near.push(c.clone()) } }
+    if near.len() == 1 { return .Some(near[0].clone()) }
+    // Several close together: only one still running can be told apart. None close: the command
+    // may have waited for the person's OK, and then its call has no result yet. Met late, its
+    // call may have left the log, and whatever else still runs would take its place.
+    if near.is_empty() && !young { return .None }
+    only_running(if near.is_empty() { calls } else { near })
+}
+
+/// The calls of one log that can have started it. Only a shell command is given a `kind`.
+priv fn add_commands(helper: str, f: LogFacts, started_ns: i64, mut out: Vec<Origin>) {
+    for d in f.deeds {
+        if d.reach.kind.is_empty() || !(d.refusal is .NotRefused) || d.at_ns > started_ns + EARLY_NS { continue }
+        out.push(Origin { helper: helper.clone(), deed: d.clone() })
+    }
+}
+
+priv fn only_running(calls: Vec<Origin>) -> Option<Origin> {
+    let found: Vec<Origin> = []
+    for c in calls { if !c.deed.done { found.push(c.clone()) } }
+    if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+}

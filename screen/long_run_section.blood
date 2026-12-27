@@ -1,0 +1,70 @@
+/// PURPOSE  The "Running for a long time" part of a session's page.
+/// WHY      What helps the person decide: what it is, who asked for it and what it reaches.
+/// RULES    Its rows are kept between draws, so they never depend on the notice. Running long is
+///          not a fault.
+/// EFFECTS  none
+namespace lookout.screen
+
+priv fn long_run_rows(s: State, x: lookout.model.Session, r: lookout.model.LongRun, width: u64) -> Vec<Line> {
+    let open = !is_let_go(s, r)
+    let age: Vec<Span> = [span("for ${lookout.model.age_words(r.age_s)}", faint_ink())]
+    let room = width - std.num.min(width, spans_width(age) + 3)
+    let tap = if open { Tap.LongRun } else { Tap.Nothing }
+    let out: Vec<Line> = [Line { spans: spread([strong("◷ ${shorten_name(r.name, room)}", text_ink())], age, width), tap, mark: .Plain }]
+    if r.from is .Some(from) {
+        let who = if from.helper.is_empty() {
+            MAIN_AGENT.clone()
+        } else if find_helper(x, from.helper) is .Some(h) {
+            agent_name(h.job)
+        } else {
+            "A helper"
+        }
+        append(mut out, set_in("$who · ${said_of(s, from.deed)}", soft_ink(), 2, if is_technical(s) { 4 } else { 2 }, width))
+        let layers: Vec<str> = []
+        for l in from.deed.reach.layers { layers.push(layer_words(l)) }
+        let reaches = if layers.is_empty() { "Nothing outside itself was spotted." } else { "Reaches ${std.text.join(layers, ", ")}" }
+        append(mut out, set_in(reaches, text_ink(), 2, 3, width))
+        append(mut out, run_risk_rows(from.deed.reach, width))
+    } else {
+        append(mut out, set_in("I can't tell which request started it.", soft_ink(), 2, 2, width))
+    }
+    if open {
+        let button: Vec<Span> = [span("  [ ", press_ink()), strong("S Stop or let it run", press_ink()), span(" ]", press_ink())]
+        out.push(Line { spans: clip(button, width), tap: .LongRun, mark: .Plain })
+    } else {
+        append(mut out, set_in("You let it run.", faint_ink(), 2, 1, width))
+    }
+    out
+}
+
+/// Nothing for an ordinary command.
+priv fn run_risk_rows(reach: lookout.model.Reach, width: u64) -> Vec<Line> {
+    match reach.risk {
+        .Ordinary => return [],
+        .Careful => {},
+        .Dangerous => {},
+    }
+    let look = risk_badge(reach.risk)
+    let head: Vec<Span> = [span("  ", look.ink), strong("${look.glyph} ${look.word}", look.ink)]
+    if spans_width(head) + columns_of(reach.why) + 2 <= width {
+        head.push(span("  ${reach.why}", text_ink()))
+        return [line(head)]
+    }
+    let out: Vec<Line> = [line(clip(head, width))]
+    append(mut out, set_in(reach.why, text_ink(), 4, 3, width))
+    out
+}
+
+priv fn long_run_section(s: State, x: lookout.model.Session, width: u64) -> Vec<Line> {
+    if x.long_runs.is_empty() { return [] }
+    let out: Vec<Line> = [section("Running for a long time", "${x.long_runs.len()}", width)]
+    for r in x.long_runs { append(mut out, long_run_rows(s, x, r, width)) }
+    // Which call started a command is a match by time, so it is said only where one is shown.
+    let matched = false
+    for r in x.long_runs { if r.from is .Some(_) { matched = true } }
+    let meant = "It may be meant to take this long."
+    let said = if matched { "Matched by time with the commands in Claude's log, so it can be wrong. $meant" } else { meant.clone() }
+    append(mut out, wrapped(said, faint_ink(), 0, width))
+    out.push(blank())
+    out
+}

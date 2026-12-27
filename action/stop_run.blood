@@ -1,0 +1,83 @@
+/// PURPOSE  Stop one command a session started, after the person said yes.
+/// WHY      The only code that ends a program, so every check before it is in one file.
+/// RULES    Only after the person's yes. Only processes checked by number and start time just
+///          before. Ask first (TERM), force later (KILL). The Claude session itself is never
+///          touched.
+/// EFFECTS  std.sys.Fs (read only), std.sys.Process (kill), std.sys.Clock
+namespace lookout.action
+
+priv const LOOK_EVERY_NS: i64 = 100000000
+/// A polite request gets 3 seconds to save and leave; a forced end only needs to take effect.
+priv const LOOKS_AFTER_ASKING: u64 = 30
+priv const LOOKS_AFTER_FORCING: u64 = 10
+
+priv const SESSION_CLOSED: str = "That session has closed, so I stopped nothing."
+priv const ALREADY_ENDED: str = "It had already ended, so there was nothing to stop."
+priv const LEFT_ALONE: str = "It holds another Claude, or more than I can stop safely, so I left it alone."
+priv const NOT_FORCED: str = "I asked it to stop, but it holds another Claude or more than I can stop safely, so I didn't force it."
+priv const STILL_THERE: str = "I couldn't stop all of it. It may belong to another user, such as the administrator."
+
+/// "" when it was stopped, otherwise one plain sentence for the person.
+pub fn stop_run(pid: u64, proc_start: str, command: u64, start: u64) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    // Without a start time the number alone could be any later program.
+    if proc_start.is_empty() || !lookout.reader.is_running(pid, proc_start) { return SESSION_CLOSED }
+    let procs: Vec<lookout.reader.Proc> = []
+    match lookout.reader.command_now(pid, command, start) {
+        .Gone => { return ALREADY_ENDED }
+        .Protected => { return LEFT_ALONE }
+        .Running { procs: found } => { procs = found.clone() }
+    }
+    if procs.len() == 0 { return ALREADY_ENDED }
+    signal("-TERM", procs, pid)
+    wait_for_end(procs, LOOKS_AFTER_ASKING)
+    // The command's own shell is often gone by now while what it started lives on, so from here
+    // the processes already known are followed, not the command.
+    match lookout.reader.grown(procs) {
+        .Gone => { return "" }
+        .Protected => { return NOT_FORCED }
+        .Running { procs: found } => { procs = with_new(procs, found) }
+    }
+    signal("-KILL", procs, pid)
+    wait_for_end(procs, LOOKS_AFTER_FORCING)
+    match lookout.reader.grown(procs) {
+        .Gone => "",
+        .Protected => STILL_THERE,
+        .Running { .. } => STILL_THERE,
+    }
+}
+
+/// Signals those still running, checked right before, so that a number since given to another
+/// program is not hit.
+priv fn signal(name: str, procs: Vec<lookout.reader.Proc>, session: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let argv = kill_words(name, lookout.reader.still_running(procs), session)
+    // kill fails when even one had ended by itself, so only what still runs says how it went.
+    if argv.len() > 0 { let _ = run(argv.clone()) }
+}
+
+/// The command line that signals `procs`, or nothing when there is nobody to signal.
+/// Numbers below 2 mean a group or the system itself, and the session is never a target.
+priv fn kill_words(name: str, procs: Vec<lookout.reader.Proc>, session: u64) -> Vec<str> {
+    let words: Vec<str> = ["kill", name.clone(), "--"]
+    for p in procs {
+        if p.pid >= 2 && p.pid != session { words.push("${p.pid}") }
+    }
+    if words.len() == 3 { return [] }
+    words
+}
+
+/// `known`, then those of `now` not in it. A reused number with a new start time is new.
+priv fn with_new(known: Vec<lookout.reader.Proc>, now: Vec<lookout.reader.Proc>) -> Vec<lookout.reader.Proc> {
+    let all = known.clone()
+    for p in now {
+        if !known.contains(p) { all.push(p) }
+    }
+    all
+}
+
+/// Returns as soon as none of `procs` runs, or after `looks` waits.
+priv fn wait_for_end(procs: Vec<lookout.reader.Proc>, looks: u64) needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..looks {
+        if lookout.reader.still_running(procs).len() == 0 { return }
+        std.time.sleep(std.time.Duration { ns: LOOK_EVERY_NS })
+    }
+}

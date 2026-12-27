@@ -18,6 +18,10 @@ priv fn tap_words(m: lookout.model.Msg) -> str {
         .PressedOpen => "open",
         .Versions { report: _ } => "versions",
         .PressedBack => "back",
+        .PressedLongRun => "long run",
+        .PressedStopRun => "stop run",
+        .PressedLetRun => "let run",
+        .StoppedRun { note: _ } => "stopped run",
     }
 }
 

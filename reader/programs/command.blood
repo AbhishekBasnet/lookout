@@ -1,0 +1,96 @@
+/// PURPOSE  Find every process of one command, for the code that stops it.
+/// WHY      Only reader/ knows /proc. Numbers are given out again, so each process is named by its
+///          number and its start time together.
+/// RULES    All of the command or nothing: a tree too large to list is `Protected`, never cut
+///          short. A child counts only while it still names the parent it was listed under, so
+///          a number given out again during the walk is not taken along.
+/// EFFECTS  std.sys.Fs (reads /proc only)
+namespace lookout.reader
+
+@derive(Copy, Eq, Show)
+pub struct Proc { pid: u64, start: u64 }
+
+pub enum Command {
+    /// Ended, or its number now belongs to something else, or the session didn't start it.
+    Gone,
+    /// It holds another Claude or Lookout itself, which must never be stopped this way.
+    Protected,
+    /// The command first, then everything under it.
+    Running { procs: Vec<Proc> },
+}
+
+priv const MOST_IN_COMMAND: u64 = 500
+
+/// A process to look at. `parent` is the one it was listed under and must still name; 0 for one
+/// the caller already knows, which is told by its `start` instead, whoever its parent is now.
+@derive(Copy)
+priv struct Under { pid: u64, parent: u64, start: u64 = 0 }
+
+pub fn command_now(session: u64, command: u64, start: u64) -> Command needs { std.sys.Fs } {
+    let first = stat_fields(command)
+    if command <= 1 || !is_alive(first, start) || first[1] != "$session" { return .Gone }
+    walk([Under { pid: command, parent: session }])
+}
+
+/// Those of `procs` that still run, then everything now under any of them. For after a polite
+/// stop: the outer shell may be gone while a program that ignored it runs on and starts more.
+pub fn grown(procs: Vec<Proc>) -> Command needs { std.sys.Fs } {
+    let known: Vec<Under> = []
+    // Only the live ones: a number that was given out again may turn up as someone's child.
+    for p in still_running(procs) { known.push(Under { pid: p.pid, parent: 0, start: p.start }) }
+    walk(known)
+}
+
+/// `from` and everything under it, breadth first, each process once.
+priv fn walk(move from: Vec<Under>) -> Command needs { std.sys.Fs } {
+    if from.is_empty() { return .Gone }
+    if from.len() > MOST_IN_COMMAND { return .Protected }
+    let own = own_number()
+    let scanned = std.Map.new<u64, Vec<u64>>()
+    let scanning = listed_children(from[0].pid) is .None
+    if scanning { scanned = scan_parents() }
+    let met = std.Set.new<u64>()
+    for u in from { let _ = met.insert(u.pid) }
+    let queue = from
+    let procs: Vec<Proc> = []
+    let at: u64 = 0
+    while at < queue.len() {
+        let Under { pid, parent, start } = queue[at]
+        at += 1
+        let f = stat_fields(pid)
+        // Gone since it was listed, or finished.
+        if f.len() < 20 || f[0] == "Z" { continue }
+        // Its number is someone else's now.
+        if (parent == 0 && f[19] != "$start") || (parent != 0 && f[1] != "$parent") { continue }
+        if pid == own || is_claude(args_of(pid)) { return .Protected }
+        procs.push(Proc { pid, start: std.num.parse_u64(f[19]) ?? 0 })
+        let kids = if scanning { scanned.get_cloned(pid) ?? [] } else { listed_children(pid) ?? [] }
+        for child in kids {
+            if !met.insert(child) { continue }
+            if queue.len() >= MOST_IN_COMMAND { return .Protected }
+            queue.push(Under { pid: child, parent: pid })
+        }
+    }
+    if procs.is_empty() { .Gone } else { .Running { procs } }
+}
+
+/// Those of `procs` that still run. One that ended and waits to be collected (Z) does not.
+pub fn still_running(procs: Vec<Proc>) -> Vec<Proc> needs { std.sys.Fs } {
+    let out: Vec<Proc> = []
+    for p in procs {
+        if is_alive(stat_fields(p.pid), p.start) { out.push(p) }
+    }
+    out
+}
+
+/// Whether these stat fields are of the process that started at `start`, and it still runs.
+priv fn is_alive(f: Vec<str>, start: u64) -> bool {
+    f.len() >= 20 && f[0] != "Z" && f[19] == "$start"
+}
+
+/// Lookout's own process number; 0 if Linux won't say.
+priv fn own_number() -> u64 needs { std.sys.Fs } {
+    let words = proc_text("/proc/self/stat").split(" ")
+    if words.is_empty() { return 0 }
+    std.num.parse_u64(words[0]) ?? 0
+}

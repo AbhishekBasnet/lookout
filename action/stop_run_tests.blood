@@ -1,0 +1,51 @@
+/// PURPOSE  Check who gets signalled when a command is stopped, with made-up processes.
+/// WHY      A wrong number would end somebody else's program, so no real kill runs here.
+/// EFFECTS  std.sys.Fs (in memory)
+namespace lookout.action
+
+priv fn sr_proc(pid: u64, start: u64) -> lookout.reader.Proc { lookout.reader.Proc { pid, start } }
+
+test "kill is given every process in order, after --" {
+    let words = kill_words("-TERM", [sr_proc(30, 1), sr_proc(20, 2), sr_proc(40, 3)], 500)
+    assert words == ["kill", "-TERM", "--", "30", "20", "40"]
+}
+
+test "with nobody to signal there is no kill command" {
+    assert kill_words("-KILL", [], 500).len() == 0
+    assert kill_words("-KILL", [sr_proc(0, 1), sr_proc(1, 1)], 500).len() == 0
+}
+
+test "numbers below 2 and the session itself are never signalled" {
+    let words = kill_words("-KILL", [sr_proc(0, 1), sr_proc(2, 1), sr_proc(1, 1), sr_proc(500, 1)], 500)
+    assert words == ["kill", "-KILL", "--", "2"]
+}
+
+test "new processes are added once, told apart by number and start time" {
+    let all = with_new([sr_proc(10, 1), sr_proc(11, 2)], [sr_proc(11, 2), sr_proc(12, 3), sr_proc(10, 9)])
+    assert all == [sr_proc(10, 1), sr_proc(11, 2), sr_proc(12, 3), sr_proc(10, 9)]
+    assert with_new([sr_proc(10, 1)], []) == [sr_proc(10, 1)]
+}
+
+test "a session that has closed, was replaced or has no start time stops nothing" {
+    // Host only supplies Process: files stay in memory, and these end before any kill.
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            assert stop_run(500, "77", 600, 1) == SESSION_CLOSED
+            let made = try { fake_program(500, 200, "77")?; true } catch { std.sys.IoError { .. } => false }
+            assert made
+            assert stop_run(500, "78", 600, 1) == SESSION_CLOSED
+            assert stop_run(500, "", 600, 1) == SESSION_CLOSED
+        }
+    }
+}
+
+test "a command that is not there has already ended" {
+    // Host only supplies Process: files stay in memory, and these end before any kill.
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let made = try { fake_program(500, 200, "77")?; true } catch { std.sys.IoError { .. } => false }
+            assert made
+            assert stop_run(500, "77", 600, 1) == ALREADY_ENDED
+        }
+    }
+}

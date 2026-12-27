@@ -53,6 +53,9 @@ priv fn press(mut s: State, code: u32, repeated: bool) -> bool {
     }
     if code == 'b' || code == 'B' { toggle_page(mut s, 1) }
     if (code == 'w' || code == 'W') && !repeated { press_keep_warm(mut s) }
+    if (code == 's' || code == 'S') && !repeated { press_long_run(mut s) }
+    if (code == 'x' || code == 'X') && !repeated { press_stop_run(mut s) }
+    if (code == 'c' || code == 'C') && !repeated { press_let_run(mut s) }
     if code == '?' { toggle_page(mut s, 2) }
     if code == 'd' || code == 'D' {
         s.wording = match s.wording { .Plain => Wording.Technical, .Technical => Wording.Plain }

@@ -3,15 +3,17 @@
 ///          plumbing (MCP servers and the like) stays in Claude's. So a direct child counts
 ///          only if it leads its own session or is the command shell. The shell that merely
 ///          wraps a command is hidden in favour of what it runs, and another Claude is named
-///          but not entered, because its programs are its own.
+///          but not entered, because its programs are its own. Each program remembers which
+///          direct child it came from: that is one command, listed itself or not.
 /// EFFECTS  std.sys.Fs (reads /proc only)
 namespace lookout.reader
 
 priv const MOST_SEEN: u64 = 200
 priv const DEEPEST: u64 = 16
 
-/// A program worth listing; `start` is in clock ticks since boot.
-priv struct Found { pid: u64, name: str, start: u64 }
+/// A program worth listing; `start` is in clock ticks since boot. `command` is the direct child
+/// of the session it belongs to, itself or an ancestor, and `command_start` that one's start.
+priv struct Found { pid: u64, name: str, start: u64, command: u64, command_start: u64 }
 
 priv fn proc_text(path: str) -> str needs { std.sys.Fs } {
     std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? [])
@@ -58,9 +60,17 @@ priv fn scan_parents() -> std.Map<u64, Vec<u64>> needs { std.sys.Fs } {
     by_parent
 }
 
-/// What is still to be looked at: a process, and how far under the session it is.
+/// A command line, word by word.
+priv fn args_of(pid: u64) -> Vec<str> needs { std.sys.Fs } {
+    let args = proc_text("/proc/$pid/cmdline").split("\u{0}")
+    while !args.is_empty() && args[args.len() - 1].is_empty() { let _ = args.pop() ?? "" }
+    args
+}
+
+/// What is still to be looked at: a process, how far under the session it is, and its command.
+/// A direct child's own command is only known once its stat has been read.
 @derive(Copy)
-priv struct Step { pid: u64, depth: u64 }
+priv struct Step { pid: u64, depth: u64, command: u64 = 0, command_start: u64 = 0 }
 
 priv fn find_programs(root: u64) -> Vec<Found> needs { std.sys.Fs } {
     let scanned = std.Map.new<u64, Vec<u64>>()
@@ -84,28 +94,29 @@ priv fn find_programs(root: u64) -> Vec<Found> needs { std.sys.Fs } {
         // Gone since it was listed, or finished and waiting to be collected.
         let f = stat_fields(pid)
         if f.len() < 20 || f[0] == "Z" { continue }
-        let args = proc_text("/proc/$pid/cmdline").split("\u{0}")
-        while !args.is_empty() && args[args.len() - 1].is_empty() { let _ = args.pop() ?? "" }
+        let args = args_of(pid)
         let shell = is_wrapper(args)
         if depth == 1 && !shell && f[3] != "$pid" { continue }
         let start = std.num.parse_u64(f[19]) ?? 0
+        let command = if depth == 1 { pid } else { queue[at - 1].command }
+        let command_start = if depth == 1 { start } else { queue[at - 1].command_start }
         if is_claude(args) {
-            out.push(Found { pid, name: "claude", start })
+            out.push(Found { pid, name: "claude", start, command, command_start })
             continue
         }
         let kids: Vec<u64> = []
         if depth < DEEPEST {
             kids = if scanning { scanned.get_cloned(pid) ?? [] } else { listed_children(pid) ?? [] }
         }
-        for child in kids { queue.push(Step { pid: child, depth: depth + 1 }) }
+        for child in kids { queue.push(Step { pid: child, depth: depth + 1, command, command_start }) }
         if shell {
             // A wrapper with nothing under it is busy inside the shell itself.
-            if kids.is_empty() { out.push(Found { pid, name: "shell command", start }) }
+            if kids.is_empty() { out.push(Found { pid, name: "shell command", start, command, command_start }) }
             continue
         }
         // Linux's short name is only needed when the command line gives none.
         let comm = if args.is_empty() || !is_plain(program_word(args[0])) { proc_text("/proc/$pid/comm") } else { "" }
-        out.push(Found { pid, name: program_name(args, comm.trim()), start })
+        out.push(Found { pid, name: program_name(args, comm.trim()), start, command, command_start })
     }
     out
 }

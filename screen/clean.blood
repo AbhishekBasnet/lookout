@@ -88,6 +88,15 @@ priv fn clean_session(mut x: lookout.model.Session) {
         clean_facts(mut x.helpers[i].facts)
     }
     for i in 0..x.programs.len() { scrub(mut x.programs[i].name) }
+    for i in 0..x.long_runs.len() {
+        scrub(mut x.long_runs[i].name)
+        if std.mem.replace(mut x.long_runs[i].from, .None) is .Some(from) {
+            let origin = from.clone()
+            scrub(mut origin.helper)
+            clean_deed(mut origin.deed)
+            x.long_runs[i].from = .Some(origin)
+        }
+    }
     for i in 0..x.warnings.len() {
         scrub(mut x.warnings[i].first)
         scrub(mut x.warnings[i].second)
