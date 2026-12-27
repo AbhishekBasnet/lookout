@@ -28,3 +28,5 @@ Lookout only reads Claude's files, and nothing leaves your computer. It acts onl
 type the Keep warm message into a session, and stop a long-running command that Claude started.
 
 Written in pure Blood, with no outside dependencies. The screenshots show made-up sessions.
+
+License: [MIT](LICENSE)
